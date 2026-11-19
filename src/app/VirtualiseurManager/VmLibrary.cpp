@@ -244,12 +244,26 @@ fs::path VarsStorePath(const VmEntry& vm)
     return vm.directory / L"vars.fd";
 }
 
+// A file shipped with Virtualiseur, next to `directory` or, for an executable
+// run from its build output (out\x64\Release), in the dist\ folder of a parent
+// directory. Empty if found nowhere.
+static fs::path ShippedFile(const fs::path& directory, const fs::path& relative)
+{
+    if (directory.empty()) return {};
+    if (PathExists(directory / relative)) return directory / relative;
+    auto ancestor = directory;
+    for (int level = 0; level < 7 && ancestor.has_parent_path() && ancestor.parent_path() != ancestor; ++level) {
+        ancestor = ancestor.parent_path();
+        if (PathExists(ancestor / L"dist" / relative)) return ancestor / L"dist" / relative;
+    }
+    return {};
+}
+
 fs::path VarsTemplate()
 {
     const auto vm = FindVmExecutable();
     if (vm.empty()) return {};
-    const auto image = vm.parent_path() / L"firmware" / L"OVMF_VARS_4M.fd";
-    return PathExists(image) ? image : fs::path{};
+    return ShippedFile(vm.parent_path(), fs::path(L"firmware") / L"OVMF_VARS_4M.fd");
 }
 
 void CopyVarsStore(const fs::path& from, const fs::path& to)
@@ -317,8 +331,7 @@ const wchar_t* FirmwareText(Firmware firmware)
 
 fs::path GuestToolsImage()
 {
-    const auto image = ExecutableDirectory() / L"VirtualiseurGuestTools.iso";
-    return PathExists(image) ? image : fs::path{};
+    return ShippedFile(ExecutableDirectory(), L"VirtualiseurGuestTools.iso");
 }
 
 bool VirglAvailable()

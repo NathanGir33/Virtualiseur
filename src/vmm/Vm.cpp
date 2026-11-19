@@ -456,12 +456,12 @@ void Vm::BuildDevices()
 
 void Vm::SetupFirmware(const AcpiConfig& acpi)
 {
-    const auto vmmDirectory = [] {
-        std::wstring path(32768, L'\0');
-        path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-        return std::filesystem::path(path).parent_path();
-    }();
-    if (config_.uefiCode.empty()) config_.uefiCode = vmmDirectory / L"firmware" / L"OVMF_CODE_4M.fd";
+    if (config_.uefiCode.empty()) config_.uefiCode = ShippedFile(std::filesystem::path(L"firmware") / L"OVMF_CODE_4M.fd");
+    if (!std::filesystem::exists(config_.uefiCode)) {
+        throw std::runtime_error("Firmware UEFI introuvable : " + PathUtf8(config_.uefiCode) +
+                                 ". Il est livré avec Virtualiseur (dossier firmware) ; depuis les sources, lance build.ps1 "
+                                 "(tools\\fetch-ovmf.ps1 le télécharge dans dist\\firmware).");
+    }
     if (config_.uefiVars.empty()) {
         const auto folder = config_.disk.empty() ? std::filesystem::current_path() : config_.disk.parent_path();
         config_.uefiVars = folder / L"vars.fd";
@@ -906,11 +906,26 @@ Vm::GuestAgentsState Vm::GuestAgents() const noexcept
     return state;
 }
 
-std::filesystem::path Vm::GuestToolsImage()
+std::filesystem::path Vm::ShippedFile(const std::filesystem::path& relative)
 {
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-    const auto image = std::filesystem::path(path).parent_path() / L"VirtualiseurGuestTools.iso";
+    const auto directory = std::filesystem::path(path).parent_path();
+    std::error_code error;
+    if (std::filesystem::is_regular_file(directory / relative, error)) return directory / relative;
+    // Build output (src\vmm\out\x64\Release): the repository's dist\ is a few levels up.
+    auto ancestor = directory;
+    for (int level = 0; level < 6 && ancestor.has_parent_path() && ancestor.parent_path() != ancestor; ++level) {
+        ancestor = ancestor.parent_path();
+        const auto candidate = ancestor / L"dist" / relative;
+        if (std::filesystem::is_regular_file(candidate, error)) return candidate;
+    }
+    return directory / relative;
+}
+
+std::filesystem::path Vm::GuestToolsImage()
+{
+    const auto image = ShippedFile(L"VirtualiseurGuestTools.iso");
     std::error_code error;
     return std::filesystem::is_regular_file(image, error) ? image : std::filesystem::path{};
 }

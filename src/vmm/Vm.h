@@ -180,6 +180,11 @@ public:
     GuestAgentsState GuestAgents() const noexcept;
     // The guest tools CD shipped next to VirtualiseurVM.exe (empty if missing).
     static std::filesystem::path GuestToolsImage();
+    // A file shipped with Virtualiseur (firmware\..., the guest tools CD):
+    // next to VirtualiseurVM.exe, or in the dist\ folder of a parent
+    // directory when the VMM runs from its build output (out\x64\Release).
+    // When found nowhere: the path next to the executable (for messages).
+    static std::filesystem::path ShippedFile(const std::filesystem::path& relative);
     // PNG of the screen at most `maxWidth` wide (manager preview); false
     // without a graphical screen yet.
     bool WriteThumbnail(const std::filesystem::path& path, std::uint32_t maxWidth);
