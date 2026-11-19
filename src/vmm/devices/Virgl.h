@@ -3,6 +3,8 @@
 #include <Windows.h>
 #include <d3d11.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -10,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace vmm {
 
@@ -82,6 +85,13 @@ public:
     // GPU thread only: creates a ctx0 fence; the GPU thread then polls until
     // it retires and calls the fence callback.
     void CreateFence(std::uint32_t fence, std::uint32_t context);
+    // GPU thread: `hook` runs after each batch of tasks, and once more when
+    // the deadline given to WakeAt passes with no task (deferred work).
+    void SetIdleHook(std::function<void()> hook) { idleHook_ = std::move(hook); }
+    // Any thread: the GPU thread also waits for `event` (auto-reset) and runs
+    // `onSignal` when it fires, during its active wait too.
+    void AddWaitEvent(HANDLE event, std::function<void()> onSignal);
+    void WakeAt(std::chrono::steady_clock::time_point deadline);
 
     // --- Direct3D sharing of the screen (GPU thread only) ---
     // True when the host driver offers WGL_NV_DX_interop2 and the bridge
@@ -118,7 +128,12 @@ private:
     HANDLE taskEvent_ = nullptr;  // Auto-reset: tasks were posted.
     HANDLE pollTimer_ = nullptr;  // High resolution: fence polling period.
     std::deque<std::function<void()>> tasks_;
+    std::atomic_bool posted_ = false; // Tasks waiting (cheap check for the active wait).
     bool stopping_ = false;
+    std::function<void()> idleHook_;                    // GPU thread.
+    std::vector<HANDLE> waitEvents_;                    // GPU thread.
+    std::vector<std::function<void()>> waitCallbacks_;  // GPU thread.
+    std::chrono::steady_clock::time_point wakeAt_{};    // GPU thread; epoch: none.
     std::uint32_t lastFence_ = 0;     // GPU thread.
     std::uint32_t retiredFence_ = 0;  // GPU thread.
 

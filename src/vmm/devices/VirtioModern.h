@@ -83,6 +83,8 @@ protected:
     // An event the doorbell of `queue` signals directly (a worker thread's
     // wake-up event), bypassing QueueNotify; nullptr to use QueueNotify.
     virtual HANDLE NotifyEvent(std::uint16_t /*queue*/) { return nullptr; }
+    // For a device's own worker woken by its NotifyEvent: QueueNotify under Lock().
+    void ServiceQueue(std::uint16_t queue);
     virtual void DeviceReset() {}
     virtual void DriverOk() {}
 
@@ -153,7 +155,6 @@ private:
     void RegisterDoorbells(std::uint32_t barBase);
     void UnregisterDoorbells();
     void NotifyThread(std::stop_token stop);
-    void ServiceQueue(std::uint16_t queue);
 
     InterruptSink& sink_;
     virtualiseur::whp::Partition* doorbellPartition_;

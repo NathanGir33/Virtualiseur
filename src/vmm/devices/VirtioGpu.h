@@ -5,6 +5,7 @@
 #include "../core/SharedGpu.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -89,7 +90,11 @@ protected:
     std::uint8_t ReadDeviceConfig(std::uint32_t offset) override;
     void WriteDeviceConfig(std::uint32_t offset, std::uint8_t value) override;
     void QueueNotify(std::uint16_t queue) override;
+    // 3D: the doorbells wake the GPU thread itself (one thread wake-up per
+    // command instead of two: EDK2's GOP sends hundreds, one at a time).
+    HANDLE NotifyEvent(std::uint16_t queue) override { return virgl_ && queue < 2 ? gpuWake_[queue] : nullptr; }
     void DeviceReset() override;
+    void DriverOk() override;
 
 private:
     struct BackingEntry {
@@ -150,11 +155,23 @@ private:
     bool UseTexture();
     bool EnsureSharedTexture(std::uint32_t width, std::uint32_t height);
     void RefreshScreen(); // Whole scanout again (display path changed).
+    // Guest flushes (virgl): accumulated, then brought to the window at most
+    // every kScreenInterval. EDK2's GOP flushes every small blit (hundreds
+    // per GRUB key press), each copy locking the Direct3D interop: copied
+    // one by one they made GRUB crawl. A guest presenting frames (one flush
+    // per frame, 16 ms apart at 60 Hz) is copied at once, as before.
+    void QueueScreenUpdate(std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom);
+    void FlushScreenUpdates();
     void Reset3d();
     bool BuildBacking(const std::vector<std::uint8_t>& request, std::vector<BackingEntry>& backing,
                       std::uint64_t& total) const;
 
     std::unique_ptr<VirglRenderer> virgl_;
+    HANDLE gpuWake_[2] = {}; // Doorbell events of the control and cursor queues (3D).
+    // The guest driver negotiated VIRTIO_GPU_F_VIRGL (Linux with Mesa). The
+    // UEFI firmware and boot loaders do not: their 2D commands are then run
+    // at once in system memory (as without 3D), not through virglrenderer.
+    std::atomic_bool use3d_ = false;
     std::uint32_t numCapsets_ = 0;
     std::uint32_t capsetVersion_[2] = {};
     std::uint32_t capsetSize_[2] = {};
@@ -162,6 +179,10 @@ private:
     std::map<std::uint32_t, VirglResource> virglResources_;
     std::deque<std::shared_ptr<Command>> fenced_;
     std::uint32_t scanoutResourceId_ = 0;
+    // GPU thread: pending flushed area (scanout resource coordinates).
+    bool pendingScreen_ = false;
+    std::uint32_t pendingLeft_ = 0, pendingTop_ = 0, pendingRight_ = 0, pendingBottom_ = 0;
+    std::chrono::steady_clock::time_point lastScreenUpdate_{};
     bool scanoutSwapRedBlue_ = false;
     bool sharedFailed_ = false;                 // GPU thread: the texture path broke, readback for good.
     std::atomic_bool textureDisplay_ = false;   // Set by the UI.

@@ -120,12 +120,22 @@ VirtioGpu::VirtioGpu(const GuestMemory& memory, const VirtioPlacement& placement
     }
     VMM_INFO("virtio-gpu: accélération 3D virgl active (capsets VIRGL v%u, VIRGL2 v%u).",
              capsetVersion_[0], capsetVersion_[1]);
+    // Deferred screen copies (QueueScreenUpdate), run by the GPU thread.
+    virgl_->Post([this] { virgl_->SetIdleHook([this] { FlushScreenUpdates(); }); });
+    for (std::uint16_t queue = 0; queue < 2; ++queue) {
+        gpuWake_[queue] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (gpuWake_[queue] != nullptr) virgl_->AddWaitEvent(gpuWake_[queue], [this, queue] { ServiceQueue(queue); });
+    }
 }
 
 VirtioGpu::~VirtioGpu()
 {
     // Drain and stop the GPU thread while the device is still whole.
     virgl_.reset();
+    for (auto& event : gpuWake_) {
+        if (event != nullptr) CloseHandle(event);
+        event = nullptr;
+    }
 }
 
 // --- Device configuration ------------------------------------------------------------------------
@@ -161,8 +171,19 @@ void VirtioGpu::RequestDisplaySize(std::uint32_t width, std::uint32_t height)
     SignalConfigChange();
 }
 
+void VirtioGpu::DriverOk()
+{
+    const bool use3d = virgl_ && (driverFeatures_ & 1) != 0; // VIRTIO_GPU_F_VIRGL.
+    use3d_ = use3d;
+    if (virgl_) {
+        VMM_INFO(use3d ? "virtio-gpu : pilote invité 3D (virgl)."
+                       : "virtio-gpu : pilote invité 2D (micrologiciel, chargeur de démarrage) : commandes traitées sans virgl.");
+    }
+}
+
 void VirtioGpu::DeviceReset()
 {
+    use3d_ = false;
     if (virgl_) {
         ++generation_; // Commands still queued on the GPU thread are dropped.
         virgl_->Post([this] { Reset3d(); });
@@ -182,7 +203,7 @@ void VirtioGpu::DeviceReset()
 
 void VirtioGpu::QueueNotify(std::uint16_t queue)
 {
-    if (virgl_) PostCommands(queue);
+    if (use3d_) PostCommands(queue);
     else if (queue == 0) ProcessControlQueue();
     else if (queue == 1) ProcessCursorQueue();
 }
@@ -812,9 +833,7 @@ std::uint32_t VirtioGpu::Execute3dControl(Command& command)
         const auto bottom = static_cast<std::uint32_t>((std::min<std::uint64_t>)(
             static_cast<std::uint64_t>(rect.y) + rect.height, static_cast<std::uint64_t>(screen.y) + screen.height));
         if (right <= left || bottom <= top) return kRespOkNoData;
-        UpdateScreen(left, top, right - left, bottom - top);
-        const std::lock_guard lock(displayMutex_);
-        dirty_.Add(top - screen.y, bottom - screen.y);
+        QueueScreenUpdate(left, top, right, bottom);
         return kRespOkNoData;
     }
 
@@ -946,6 +965,53 @@ void VirtioGpu::UpdateScreen(std::uint32_t x, std::uint32_t y, std::uint32_t wid
         fullCopy_ = true;
     }
     Readback(x, y, width, height);
+}
+
+namespace {
+constexpr auto kScreenInterval = std::chrono::milliseconds(8);
+} // namespace
+
+void VirtioGpu::QueueScreenUpdate(std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom)
+{
+    if (pendingScreen_) {
+        pendingLeft_ = (std::min)(pendingLeft_, left);
+        pendingTop_ = (std::min)(pendingTop_, top);
+        pendingRight_ = (std::max)(pendingRight_, right);
+        pendingBottom_ = (std::max)(pendingBottom_, bottom);
+    } else {
+        pendingScreen_ = true;
+        pendingLeft_ = left;
+        pendingTop_ = top;
+        pendingRight_ = right;
+        pendingBottom_ = bottom;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastScreenUpdate_ >= kScreenInterval) {
+        FlushScreenUpdates();
+    } else {
+        virgl_->WakeAt(lastScreenUpdate_ + kScreenInterval); // The idle hook copies it then.
+    }
+}
+
+void VirtioGpu::FlushScreenUpdates()
+{
+    if (!pendingScreen_) return;
+    pendingScreen_ = false;
+    lastScreenUpdate_ = std::chrono::steady_clock::now();
+    Rect screen{};
+    {
+        const std::lock_guard lock(displayMutex_);
+        screen = scanoutRect_;
+    }
+    // Clamped again: the scanout may have changed since the flush.
+    const auto left = (std::max)(pendingLeft_, screen.x);
+    const auto top = (std::max)(pendingTop_, screen.y);
+    const auto right = (std::min)(pendingRight_, screen.x + screen.width);
+    const auto bottom = (std::min)(pendingBottom_, screen.y + screen.height);
+    if (scanoutResourceId_ == 0 || right <= left || bottom <= top) return;
+    UpdateScreen(left, top, right - left, bottom - top);
+    const std::lock_guard lock(displayMutex_);
+    dirty_.Add(top - screen.y, bottom - screen.y);
 }
 
 void VirtioGpu::RefreshScreen()

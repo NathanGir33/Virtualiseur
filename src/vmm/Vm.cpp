@@ -1253,6 +1253,7 @@ void Vm::HandleIoExit(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit)
 {
     const auto& io = exit.IoPortAccess;
     if (io.AccessInfo.StringOp || io.AccessInfo.RepPrefix) {
+        if (FastRepIn(context, exit)) return;
         WHV_EMULATOR_STATUS status{};
         const auto result = WHvEmulatorTryIoEmulation(context.emulator, &context, &exit.VpContext, &io, &status);
         if (FAILED(result) || !status.EmulationSuccessful) {
@@ -1282,6 +1283,65 @@ void Vm::HandleIoExit(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit)
     }
     const auto result = WHvSetVirtualProcessorRegisters(partition_->Handle(), context.index, names.data(), count, values.data());
     if (FAILED(result)) throw std::runtime_error("WHvSetVirtualProcessorRegisters a échoué après une E/S.");
+}
+
+bool Vm::FastRepIn(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit)
+{
+    // UEFI firmware and boot loaders read the CD (IDE data port, PIO) with
+    // "rep insw": through the emulator that is one callback per word, about
+    // 60 million for a distribution's kernel and initrd (half a minute with
+    // GRUB frozen on screen). Here: the whole count, page by page.
+    const auto& io = exit.IoPortAccess;
+    const auto& state = exit.VpContext;
+    if (io.AccessInfo.IsWrite || !io.AccessInfo.StringOp || !io.AccessInfo.RepPrefix) return false;
+    // 64-bit code (flat ES), addresses going up, no address-size prefix (0x67).
+    if (!state.ExecutionState.EferLma || !state.Cs.Long || (state.Rflags & 0x400) != 0) return false;
+    for (std::uint8_t index = 0; index < io.InstructionByteCount && index < sizeof(io.InstructionBytes); ++index) {
+        const auto byte = io.InstructionBytes[index];
+        if (byte == 0x67) return false;
+        if (byte == 0x6C || byte == 0x6D) break; // The opcode: prefixes end.
+    }
+    const auto size = static_cast<std::uint8_t>(io.AccessInfo.AccessSize);
+    if (size != 1 && size != 2 && size != 4) return false;
+
+    std::uint64_t count = io.Rcx;
+    std::uint64_t address = io.Rdi;
+    // At most 64 KiB per exit: the vCPU goes back to the guest (interrupts).
+    std::uint64_t budget = (64 * 1024) / size;
+    bool progressed = false;
+    while (count != 0 && budget != 0) {
+        if (address % size != 0) break; // An element across two pages: the emulator.
+        WHV_TRANSLATE_GVA_RESULT translation{};
+        WHV_GUEST_PHYSICAL_ADDRESS gpa = 0;
+        if (FAILED(WHvTranslateGva(partition_->Handle(), context.index, address, WHvTranslateGvaFlagValidateWrite,
+                                   &translation, &gpa)) ||
+            translation.ResultCode != WHvTranslateGvaResultSuccess) {
+            break; // Page fault and the like: the emulator raises it.
+        }
+        const auto inPage = (4096 - (address & 0xFFF)) / size;
+        const auto elements = (std::min)({count, budget, static_cast<std::uint64_t>(inPage)});
+        auto* host = memory_->Pointer(gpa, static_cast<std::size_t>(elements * size));
+        if (host == nullptr) break; // Not RAM (MMIO...): the emulator.
+        for (std::uint64_t element = 0; element < elements; ++element) {
+            const auto value = PortRead(io.PortNumber, size);
+            std::memcpy(host + element * size, &value, size);
+        }
+        count -= elements;
+        budget -= elements;
+        address += elements * size;
+        progressed = true;
+    }
+    if (!progressed) return false;
+    std::array<WHV_REGISTER_NAME, 3> names{WHvX64RegisterRcx, WHvX64RegisterRdi, WHvX64RegisterRip};
+    std::array<WHV_REGISTER_VALUE, 3> values{};
+    values[0].Reg64 = count;
+    values[1].Reg64 = address;
+    // Done: past the instruction. Otherwise it runs again for the rest.
+    values[2].Reg64 = count == 0 ? state.Rip + state.InstructionLength : state.Rip;
+    if (FAILED(WHvSetVirtualProcessorRegisters(partition_->Handle(), context.index, names.data(), 3, values.data()))) {
+        throw std::runtime_error("WHvSetVirtualProcessorRegisters a échoué après rep ins.");
+    }
+    return true;
 }
 
 void Vm::HandleMmioExit(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit)

@@ -450,12 +450,26 @@ void VirglRenderer::CreateFence(std::uint32_t fence, std::uint32_t context)
     (void)api_.createFence(static_cast<int>(fence), context);
 }
 
+void VirglRenderer::AddWaitEvent(HANDLE event, std::function<void()> onSignal)
+{
+    Post([this, event, onSignal = std::move(onSignal)]() mutable {
+        waitEvents_.push_back(event);
+        waitCallbacks_.push_back(std::move(onSignal));
+    });
+}
+
+void VirglRenderer::WakeAt(std::chrono::steady_clock::time_point deadline)
+{
+    if (wakeAt_ == std::chrono::steady_clock::time_point{} || deadline < wakeAt_) wakeAt_ = deadline;
+}
+
 void VirglRenderer::Post(std::function<void()> task)
 {
     {
         const std::lock_guard lock(mutex_);
         tasks_.push_back(std::move(task));
     }
+    posted_.store(true, std::memory_order_release);
     SetEvent(taskEvent_);
 }
 
@@ -485,21 +499,72 @@ void VirglRenderer::Thread(std::promise<bool>* started)
             const std::lock_guard lock(mutex_);
             if (stopping_ && tasks_.empty()) break;
             batch.swap(tasks_);
+            posted_.store(false, std::memory_order_relaxed);
         }
         for (auto& task : batch) task();
         api_.poll();
+        if (idleHook_) idleHook_(); // May call WakeAt for deferred work.
 
-        if (lastFence_ != retiredFence_) {
-            // Fences in flight: poll every 0.5 ms (the system timer tick is
-            // 15.6 ms, far too slow for frame pacing).
-            LARGE_INTEGER due{};
-            due.QuadPart = -5000;
-            SetWaitableTimer(pollTimer_, &due, 0, nullptr, nullptr, FALSE);
-            const HANDLE handles[2] = {taskEvent_, pollTimer_};
-            WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        } else {
-            WaitForSingleObject(taskEvent_, INFINITE);
+        // Commands often come one by one, each sent once the previous one
+        // completed (EDK2's GOP: hundreds per GRUB key press): waking this
+        // thread from its event costs ~0.6 ms on Windows, more than the
+        // command itself. After a batch, wait actively a little first.
+        // Events of the devices served here (virtio-gpu doorbells): the
+        // guest's next command reaches this thread without another thread.
+        const auto serviceEvents = [this] {
+            bool any = false;
+            for (std::size_t index = 0; index < waitEvents_.size(); ++index) {
+                if (WaitForSingleObject(waitEvents_[index], 0) == WAIT_OBJECT_0) {
+                    waitCallbacks_[index]();
+                    any = true;
+                }
+            }
+            return any;
+        };
+        // Busy (tasks run, or device events served): wait actively a little
+        // for the next command before sleeping on the events.
+        bool active = !batch.empty();
+        if (serviceEvents()) active = true;
+        if (active) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+            bool more = false;
+            while (std::chrono::steady_clock::now() < until) {
+                if (posted_.load(std::memory_order_acquire) || serviceEvents()) {
+                    more = true;
+                    break;
+                }
+                YieldProcessor();
+            }
+            if (more) continue;
         }
+
+        // Next wake-up: fences in flight are polled every 0.5 ms (the system
+        // timer tick is 15.6 ms, far too slow for frame pacing); deferred
+        // work at its deadline; otherwise only for new tasks.
+        LONGLONG wait = -1; // 100 ns units, -1: none.
+        if (lastFence_ != retiredFence_) wait = 5000;
+        if (wakeAt_ != std::chrono::steady_clock::time_point{}) {
+            const auto left = std::chrono::duration_cast<std::chrono::microseconds>(wakeAt_ - std::chrono::steady_clock::now()).count();
+            const LONGLONG units = (std::max<LONGLONG>)(left, 0) * 10;
+            wait = wait < 0 ? units : (std::min)(wait, units);
+            if (left <= 0) wakeAt_ = {}; // Due now: the hook runs at the next turn.
+        }
+        if (wait == 0) continue;
+        std::vector<HANDLE> handles{taskEvent_};
+        if (wait > 0) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -wait;
+            SetWaitableTimer(pollTimer_, &due, 0, nullptr, nullptr, FALSE);
+            handles.push_back(pollTimer_);
+        }
+        const auto first = handles.size();
+        handles.insert(handles.end(), waitEvents_.begin(), waitEvents_.end());
+        const DWORD result = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
+        // A device event that woke us was reset by the wait: serve it now.
+        if (result >= WAIT_OBJECT_0 + first && result < WAIT_OBJECT_0 + handles.size()) {
+            waitCallbacks_[result - WAIT_OBJECT_0 - first]();
+        }
+        if (wakeAt_ != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= wakeAt_) wakeAt_ = {};
     }
 
     ReleaseInterop();

@@ -247,6 +247,10 @@ private:
     void LoadBootImage();
     void VcpuThread(std::uint32_t index);
     void HandleIoExit(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit);
+    // "rep ins" in 64-bit code, done here in one exit instead of element by
+    // element in the WHP instruction emulator; false: not handled (the
+    // emulator does it).
+    bool FastRepIn(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit);
     void HandleMmioExit(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit);
     void HandleHaltExit(std::uint32_t index);
     void HandleMsrExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit);
