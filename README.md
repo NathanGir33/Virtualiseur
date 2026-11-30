@@ -120,6 +120,7 @@ libslirp (BSD-3-Clause) et ses dépendances (glib : LGPL-2.1+) sont restaurées 
 ## Limites connues
 
 - Invités **Linux** testés seulement ; Windows invité n'a pas encore été essayé sur le firmware UEFI (pas de Secure Boot ni de TPM, donc pas de Windows 11 tel quel). En mode **Linux direct**, un système installé doit avoir son noyau et son initrd sur ext2/3/4 (`grub.cfg` ou entrées BLS) ; en UEFI, c'est le chargeur de la distribution qui lit `/boot` (Btrfs compris).
+- Bureau live (Ubuntu, Fedora…) : prévoir **4 Gio** de mémoire. Le système live tourne entièrement en RAM et lit tout depuis l'ISO ; avec 2 Gio, la session d'Ubuntu n'arrive pas. Une fois installé sur le disque virtio, le système est bien plus rapide.
 - En UEFI, l'écran reste sur le menu de démarrage jusqu'au chargement de `virtio_gpu` (2 à 13 s) : le pilote UEFI de virtio-gpu n'a pas de framebuffer linéaire. Les instantanés ne gardent pas les variables UEFI (une seule version de `vars.fd`, l'actuelle).
 - Instantanés du disque seulement, sans la mémoire ; restaurer ou supprimer un instantané demande d'éteindre la machine.
 - 3D en OpenGL (virgl) seulement : ni Vulkan ni décodage vidéo matériel. Son en 16 bits.
