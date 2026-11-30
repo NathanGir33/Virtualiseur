@@ -125,7 +125,8 @@ void GuestAgent::OnOpen(bool open)
         wake_.notify_all();
         return;
     }
-    VMM_INFO("Agent invité (spice-vdagent) connecté.");
+    // The UEFI firmware opens the port too: "connected" once the agent answers.
+    VMM_DEBUG("spice-vdagent : port ouvert, en attente de l'agent.");
     AnnounceCapabilities(true);
 }
 
@@ -179,7 +180,7 @@ void GuestAgent::Dispatch(Message message)
             inbox_.push_back(std::move(message)); // The UI announces the host clipboard.
         }
         if (request) AnnounceCapabilities(false);
-        ready_ = true;
+        if (!ready_.exchange(true)) VMM_INFO("Agent invité (spice-vdagent) connecté.");
         return;
     }
     case kFileXferStatus: {

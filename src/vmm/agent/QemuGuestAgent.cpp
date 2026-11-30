@@ -145,7 +145,8 @@ void QemuGuestAgent::OnOpen(bool open)
         connectedChanged_ = true;
     }
     wake_.notify_all();
-    if (open) VMM_INFO("Agent invité QEMU (qemu-guest-agent) connecté.");
+    // The UEFI firmware opens the port too: "connected" only once it answers.
+    if (open) VMM_DEBUG("qemu-guest-agent : port ouvert, en attente de réponse.");
 }
 
 void QemuGuestAgent::SetSuspended(bool suspended)
@@ -214,7 +215,8 @@ bool QemuGuestAgent::Synchronize()
         const auto reply = std::move(replies_.front());
         replies_.pop_front();
         if (ReturnInteger(reply) == id) {
-            answering_ = true; // A real agent: firmware drivers open the port but never answer.
+            // A real agent: firmware drivers open the port but never answer.
+            if (!answering_.exchange(true)) VMM_INFO("Agent invité QEMU (qemu-guest-agent) connecté.");
             return true;
         } // Anything else is stale or a parse error of the 0xFF.
     }

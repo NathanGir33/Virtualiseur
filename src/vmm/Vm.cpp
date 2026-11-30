@@ -1368,7 +1368,8 @@ void Vm::HandleMsrExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit)
         const std::lock_guard guard(msrReportMutex_);
         if (std::find(msrReported_.begin(), msrReported_.end(), msr.MsrNumber) == msrReported_.end()) {
             msrReported_.push_back(msr.MsrNumber);
-            VMM_INFO("MSR 0x%x non géré par WHP : %s ignorée (vCPU %u).", msr.MsrNumber,
+            // Linux probes them with rdmsr_safe (RAPL energy counters...): debug only.
+            VMM_DEBUG("MSR 0x%x non géré par WHP : %s ignorée (vCPU %u).", msr.MsrNumber,
                      write ? "écriture" : "lecture lue 0", index);
         }
     }
