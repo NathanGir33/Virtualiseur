@@ -265,6 +265,10 @@ private:
     void HandleMmioExit(VcpuContext& context, const WHV_RUN_VP_EXIT_CONTEXT& exit);
     void HandleHaltExit(std::uint32_t index);
     void HandleMsrExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit);
+    // Hyper-V leaves 0x40000000-0x4000000A (WHP's answer, adjusted).
+    void HandleCpuidExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit);
+    // HV_X64_MSR_CRASH_P0-P4 and CRASH_CTL: true if `msr` is one of them.
+    bool HandleCrashMsr(std::uint32_t msr, bool write, std::uint64_t value, std::uint64_t& result, std::uint32_t index);
     void SetupFirmware(const AcpiConfig& acpi);
     void RequestStop(VmExit reason);
     void CancelAll();
@@ -332,6 +336,8 @@ private:
     std::unique_ptr<FirmwareDebugPort> debugPort_;
     std::mutex msrReportMutex_;
     std::vector<std::uint32_t> msrReported_; // MSRs already logged (UEFI).
+    std::vector<std::uint32_t> cpuidReported_; // Hyper-V CPUID leaves already logged (under msrReportMutex_).
+    std::array<std::uint64_t, 5> crashParameters_{}; // HV_X64_MSR_CRASH_P0-P4 (under msrReportMutex_).
     std::unique_ptr<NetworkBackend> network_;
 
     std::vector<std::thread> vcpus_;

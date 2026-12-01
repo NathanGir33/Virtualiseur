@@ -1348,6 +1348,9 @@ void Vm::VcpuThread(std::uint32_t index)
             case WHvRunVpExitReasonX64MsrAccess:
                 HandleMsrExit(index, exit);
                 break;
+            case WHvRunVpExitReasonX64Cpuid:
+                HandleCpuidExit(index, exit);
+                break;
             case WHvRunVpExitReasonUnrecoverableException:
                 VMM_WARN("vCPU %u: triple faute à RIP=0x%llx, redémarrage de la VM.", index,
                          static_cast<unsigned long long>(exit.VpContext.Rip));
@@ -1482,6 +1485,19 @@ void Vm::HandleMsrExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit)
 {
     const auto& msr = exit.MsrAccess;
     const bool write = msr.AccessInfo.IsWrite != 0;
+    std::uint64_t result = 0;
+    const auto value = (msr.Rdx << 32) | (msr.Rax & 0xFFFFFFFF);
+    if (HandleCrashMsr(msr.MsrNumber, write, value, result, index)) {
+        std::array<WHV_REGISTER_NAME, 3> names{WHvX64RegisterRip, WHvX64RegisterRax, WHvX64RegisterRdx};
+        std::array<WHV_REGISTER_VALUE, 3> values{};
+        values[0].Reg64 = exit.VpContext.Rip + exit.VpContext.InstructionLength;
+        values[1].Reg64 = result & 0xFFFFFFFF;
+        values[2].Reg64 = result >> 32;
+        if (FAILED(WHvSetVirtualProcessorRegisters(partition_->Handle(), index, names.data(), write ? 1 : 3, values.data()))) {
+            throw std::runtime_error("WHvSetVirtualProcessorRegisters a échoué après un accès MSR.");
+        }
+        return;
+    }
     {
         const std::lock_guard guard(msrReportMutex_);
         if (std::find(msrReported_.begin(), msrReported_.end(), msr.MsrNumber) == msrReported_.end()) {
@@ -1497,6 +1513,86 @@ void Vm::HandleMsrExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit)
     const UINT32 count = write ? 1 : 3; // A read returns EDX:EAX = 0.
     if (FAILED(WHvSetVirtualProcessorRegisters(partition_->Handle(), index, names.data(), count, values.data()))) {
         throw std::runtime_error("WHvSetVirtualProcessorRegisters a échoué après un accès MSR.");
+    }
+}
+
+// Guest crash reporting of the Hyper-V interface (TLFS: HV_X64_MSR_CRASH_P0
+// to P4, CRASH_CTL), offered through CPUID 0x40000003 EDX bit 10: Windows
+// writes its bug check code and its 4 parameters, then CrashNotify; Linux
+// does the same on a kernel panic. Logged at once, in hexadecimal.
+bool Vm::HandleCrashMsr(std::uint32_t msr, bool write, std::uint64_t value, std::uint64_t& result, std::uint32_t index)
+{
+    constexpr std::uint32_t kCrashP0 = 0x40000100;
+    constexpr std::uint32_t kCrashCtl = 0x40000105;
+    constexpr std::uint64_t kCrashNotify = 1ull << 63;
+    if (msr < kCrashP0 || msr > kCrashCtl) return false;
+    const std::lock_guard guard(msrReportMutex_);
+    if (msr == kCrashCtl) {
+        if (!write) {
+            result = kCrashNotify; // The only notification supported (no CrashMessage).
+        } else if ((value & kCrashNotify) != 0) {
+            const auto& p = crashParameters_;
+            VMM_ERROR("Plantage signalé par le système invité (vCPU %u) : code 0x%llX, paramètres 0x%llX 0x%llX 0x%llX 0x%llX.",
+                      index, static_cast<unsigned long long>(p[0]), static_cast<unsigned long long>(p[1]),
+                      static_cast<unsigned long long>(p[2]), static_cast<unsigned long long>(p[3]),
+                      static_cast<unsigned long long>(p[4]));
+        }
+        return true;
+    }
+    auto& parameter = crashParameters_[msr - kCrashP0];
+    if (write) parameter = value;
+    else result = parameter;
+    return true;
+}
+
+void Vm::HandleCpuidExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exit)
+{
+    const auto& cpuid = exit.CpuidAccess;
+    const auto leaf = static_cast<std::uint32_t>(cpuid.Rax);
+    std::uint64_t a = cpuid.DefaultResultRax, b = cpuid.DefaultResultRbx, c = cpuid.DefaultResultRcx, d = cpuid.DefaultResultRdx;
+    const auto features = partition_->SyntheticFeatures();
+    if (leaf == 0x40000003) {
+        // EDX bit 10: guest crash MSRs (handled here, through the MSR exits).
+        if (partition_->MsrExitsEnabled()) d |= 1u << 10;
+    } else if (leaf == 0x40000004) {
+        // Recommendations. Bit 5, relaxed timing: no watchdog on time that
+        // a vCPU lost to the host (CLOCK_WATCHDOG_TIMEOUT, 0x101).
+        a |= 1u << 5;
+        // A hypercall is recommended only if WHP serves it (its feature
+        // granted to the partition): otherwise HYPERVISOR_ERROR.
+        if (!features.TbFlushHypercalls) a &= ~((1u << 1) | (1u << 2)); // Local and remote TLB flush.
+        if (!features.SyntheticClusterIpi) a &= ~(1u << 10);
+        if (!features.ExtendedProcessorMasks) a &= ~(1u << 11);
+        // Spinlock retries before HvCallNotifyLongSpinWait; never without it.
+        b = features.NotifyLongSpinWait ? 0x00000FFF : 0xFFFFFFFF;
+    }
+    {
+        const std::lock_guard guard(msrReportMutex_);
+        if (std::find(cpuidReported_.begin(), cpuidReported_.end(), leaf) == cpuidReported_.end()) {
+            cpuidReported_.push_back(leaf);
+            const bool changed = a != cpuid.DefaultResultRax || b != cpuid.DefaultResultRbx || c != cpuid.DefaultResultRcx ||
+                                 d != cpuid.DefaultResultRdx;
+            VMM_INFO("CPUID 0x%08X (Hyper-V) : WHP %08llX %08llX %08llX %08llX%s", leaf,
+                     static_cast<unsigned long long>(cpuid.DefaultResultRax), static_cast<unsigned long long>(cpuid.DefaultResultRbx),
+                     static_cast<unsigned long long>(cpuid.DefaultResultRcx), static_cast<unsigned long long>(cpuid.DefaultResultRdx),
+                     changed ? " ;" : " (inchangé).");
+            if (changed) {
+                VMM_INFO("   renvoyé à l'invité : %08llX %08llX %08llX %08llX.", static_cast<unsigned long long>(a),
+                         static_cast<unsigned long long>(b), static_cast<unsigned long long>(c), static_cast<unsigned long long>(d));
+            }
+        }
+    }
+    std::array<WHV_REGISTER_NAME, 5> names{WHvX64RegisterRip, WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx,
+                                           WHvX64RegisterRdx};
+    std::array<WHV_REGISTER_VALUE, 5> values{};
+    values[0].Reg64 = exit.VpContext.Rip + exit.VpContext.InstructionLength;
+    values[1].Reg64 = a;
+    values[2].Reg64 = b;
+    values[3].Reg64 = c;
+    values[4].Reg64 = d;
+    if (FAILED(WHvSetVirtualProcessorRegisters(partition_->Handle(), index, names.data(), static_cast<UINT32>(names.size()),
+                                               values.data()))) {
+        throw std::runtime_error("WHvSetVirtualProcessorRegisters a échoué après un CPUID.");
     }
 }
 

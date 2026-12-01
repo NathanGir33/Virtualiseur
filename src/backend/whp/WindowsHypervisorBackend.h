@@ -53,6 +53,9 @@ public:
                          WHV_MAP_GPA_RANGE_FLAGS flags);
     void UnmapDeviceMemory(std::uint64_t guestPhysicalAddress, std::size_t sizeInBytes);
     bool MsrExitsEnabled() const noexcept { return msrExits_; }
+    // CPUID 0x40000000-0x4000000A exit to the VMM (WHvRunVpExitReasonX64Cpuid,
+    // with WHP's own answer as the default result). Only with enlightenments.
+    bool HypervCpuidExitsEnabled() const noexcept { return cpuidExits_; }
     // Fills one bit per 4 KiB page written since the previous query (and
     // clears them). Returns false if dirty tracking is unavailable.
     bool QueryDirtyPages(std::uint64_t guestPhysicalAddress, std::size_t sizeInBytes,
@@ -107,6 +110,7 @@ private:
     WHV_SYNTHETIC_PROCESSOR_FEATURES syntheticFeatures_{};
     HRESULT lastDoorbellError_ = S_OK;
     bool msrExits_ = false;
+    bool cpuidExits_ = false;
     std::vector<std::uint32_t> createdProcessors_;
     std::vector<MemoryMapping> memoryMappings_;
 };

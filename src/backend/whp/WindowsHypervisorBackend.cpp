@@ -141,20 +141,33 @@ Partition::Partition(std::uint32_t virtualProcessorCount, bool enableLocalApic, 
             }
         }
         if (hypervEnlightenments) EnableEnlightenments();
-        if (unhandledMsrExits) {
-            // Only the MSRs WHP does not implement: with X64MsrExit alone,
-            // every MSR access would exit.
-            WHV_EXTENDED_VM_EXITS exits{};
-            exits.X64MsrExit = 1;
-            if (SUCCEEDED(WHvSetPartitionProperty(handle_, WHvPartitionPropertyCodeExtendedVmExits, &exits, sizeof(exits)))) {
+        // Extended exits, one property for both kinds:
+        //  - MSRs: only those WHP does not implement (X64MsrExit alone
+        //    would make every MSR access exit);
+        //  - CPUID: only the Hyper-V leaves 0x40000000-0x4000000A, which
+        //    the VMM adjusts (relaxed timing, crash MSRs, hypercalls).
+        WHV_EXTENDED_VM_EXITS exits{};
+        exits.X64MsrExit = unhandledMsrExits ? 1 : 0;
+        exits.X64CpuidExit = syntheticFeatures_.AsUINT64 != 0 ? 1 : 0;
+        if (exits.AsUINT64 != 0 &&
+            SUCCEEDED(WHvSetPartitionProperty(handle_, WHvPartitionPropertyCodeExtendedVmExits, &exits, sizeof(exits)))) {
+            if (exits.X64MsrExit) {
                 WHV_X64_MSR_EXIT_BITMAP bitmap{};
                 bitmap.UnhandledMsrs = 1;
                 msrExits_ = SUCCEEDED(WHvSetPartitionProperty(handle_, WHvPartitionPropertyCodeX64MsrExitBitmap, &bitmap,
                                                               sizeof(bitmap)));
-                if (!msrExits_) {
-                    exits.X64MsrExit = 0;
-                    (void)WHvSetPartitionProperty(handle_, WHvPartitionPropertyCodeExtendedVmExits, &exits, sizeof(exits));
-                }
+            }
+            if (exits.X64CpuidExit) {
+                std::array<UINT32, 11> leaves{};
+                for (UINT32 index = 0; index < leaves.size(); ++index) leaves[index] = 0x40000000 + index;
+                cpuidExits_ = SUCCEEDED(WHvSetPartitionProperty(handle_, WHvPartitionPropertyCodeCpuidExitList, leaves.data(),
+                                                                static_cast<UINT32>(sizeof(UINT32) * leaves.size())));
+            }
+            if (!msrExits_ || !cpuidExits_) {
+                // Keep only what was fully set up.
+                exits.X64MsrExit = msrExits_ ? 1 : 0;
+                exits.X64CpuidExit = cpuidExits_ ? 1 : 0;
+                (void)WHvSetPartitionProperty(handle_, WHvPartitionPropertyCodeExtendedVmExits, &exits, sizeof(exits));
             }
         }
         CheckHRESULT("WHvSetupPartition", WHvSetupPartition(handle_));
