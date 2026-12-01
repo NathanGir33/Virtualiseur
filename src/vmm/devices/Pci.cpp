@@ -39,11 +39,13 @@ void PciFunction::SetIoBar(std::uint32_t index, std::uint16_t base, std::uint16_
     RemapBars();
 }
 
-void PciFunction::SetMmioBar(std::uint32_t index, std::uint32_t base, std::uint32_t size, MmioDevice* handler)
+void PciFunction::SetMmioBar(std::uint32_t index, std::uint32_t base, std::uint32_t size, MmioDevice* handler,
+                             DeviceLock* lock)
 {
     auto& bar = bars_[index];
     bar.size = size;
     bar.mmio = handler;
+    bar.lock = lock;
     const std::uint32_t value = base & ~(size - 1); // 32-bit, non-prefetchable.
     const std::uint32_t mask = 0xFFFFFFF0u & ~(size - 1);
     const auto offset = 0x10 + index * 4;
@@ -53,6 +55,40 @@ void PciFunction::SetMmioBar(std::uint32_t index, std::uint32_t base, std::uint3
     }
     config_[0x04] |= 0x02; // Firmware leaves memory decoding enabled.
     RemapBars();
+}
+
+void PciFunction::SetMmioBar64(std::uint32_t index, std::uint32_t base, std::uint32_t size, MmioDevice* handler)
+{
+    auto& bar = bars_[index];
+    bar.size = size;
+    bar.mmio = handler;
+    bar.is64 = true;
+    const std::uint32_t value = (base & ~(size - 1)) | 0x0C; // 64-bit, prefetchable (as QEMU's virtio-pci).
+    const std::uint32_t mask = 0xFFFFFFF0u & ~(size - 1);
+    const auto low = 0x10 + index * 4;
+    const auto high = low + 4;
+    for (std::uint32_t byte = 0; byte < 4; ++byte) {
+        config_[low + byte] = static_cast<std::uint8_t>(value >> (byte * 8));
+        writeMask_[low + byte] = static_cast<std::uint8_t>(mask >> (byte * 8));
+        config_[high + byte] = 0;
+        writeMask_[high + byte] = 0xFF;
+    }
+    config_[0x04] |= 0x02;
+    RemapBars();
+}
+
+void PciFunction::SetRamBar(std::uint32_t index, std::uint32_t size, bool prefetchable)
+{
+    auto& bar = bars_[index];
+    bar.size = size;
+    bar.ram = true;
+    const std::uint32_t value = prefetchable ? 0x08u : 0x00u; // Unassigned: the firmware places it.
+    const std::uint32_t mask = 0xFFFFFFF0u & ~(size - 1);
+    const auto offset = 0x10 + index * 4;
+    for (std::uint32_t byte = 0; byte < 4; ++byte) {
+        config_[offset + byte] = static_cast<std::uint8_t>(value >> (byte * 8));
+        writeMask_[offset + byte] = static_cast<std::uint8_t>(mask >> (byte * 8));
+    }
 }
 
 void PciFunction::SetMemoryBar(std::uint32_t index, std::uint32_t base, std::uint32_t size, bool prefetchable)
@@ -131,10 +167,29 @@ void PciFunction::RemapBars()
     const bool memoryEnabled = (config_[0x04] & 0x02) != 0;
     for (std::uint32_t index = 0; index < bars_.size(); ++index) {
         auto& bar = bars_[index];
-        if ((bar.io != nullptr || bar.mmio != nullptr) && BarSizing(index)) {
+        // A 64-bit BAR is sized half by half: all ones in either half.
+        const bool sizing = BarSizing(index) || (bar.is64 && BarAddress(index + 1) == 0xFFFFFFFFu);
+        if ((bar.io != nullptr || bar.mmio != nullptr || bar.ram) && sizing) {
             // Disabling decoding still unmaps (the device stops answering).
             const bool enabled = bar.io != nullptr ? ioEnabled : memoryEnabled;
             if (enabled) continue;
+        }
+        if (bar.ram) {
+            const auto address = BarAddress(index) & 0xFFFFFFF0u;
+            const bool shouldMap = memoryEnabled && !sizing && address != 0 &&
+                                   static_cast<std::uint64_t>(address) + bar.size <= 0xFEC00000ull;
+            if (bar.mapped && (!shouldMap || bar.mappedBase != address)) {
+                RamBarChanged(index, bar.mappedBase, false);
+                VMM_DEBUG("PCI %04x:%04x BAR%u (mémoire) retiré de 0x%08x.", config_[0] | (config_[1] << 8), config_[2] | (config_[3] << 8), index, bar.mappedBase);
+                bar.mapped = false;
+            }
+            if (shouldMap && !bar.mapped) {
+                bar.mappedBase = address;
+                bar.mapped = true;
+                RamBarChanged(index, address, true);
+                VMM_DEBUG("PCI %04x:%04x BAR%u (mémoire) projeté à 0x%08x (%u octets).", config_[0] | (config_[1] << 8), config_[2] | (config_[3] << 8), index, address, bar.size);
+            }
+            continue;
         }
         if (bar.io != nullptr && ioBus_ != nullptr) {
             const auto address = BarAddress(index) & 0xFFFFFFFCu;
@@ -152,8 +207,9 @@ void PciFunction::RemapBars()
             }
         } else if (bar.mmio != nullptr && mmioBus_ != nullptr) {
             const auto address = BarAddress(index) & 0xFFFFFFF0u;
-            // Never from the I/O APIC up (local APIC, firmware flash at 0xFFC00000).
-            const bool shouldMap = memoryEnabled && address != 0 &&
+            // Never from the I/O APIC up (local APIC, firmware flash at
+            // 0xFFC00000); a 64-bit BAR only below 4 GiB.
+            const bool shouldMap = memoryEnabled && address != 0 && (!bar.is64 || BarAddress(index + 1) == 0) &&
                                    static_cast<std::uint64_t>(address) + bar.size <= 0xFEC00000ull;
             if (bar.mapped && (!shouldMap || bar.mappedBase != address)) {
                 mmioBus_->Unregister(bar.mappedBase, bar.mmio);
@@ -162,7 +218,7 @@ void PciFunction::RemapBars()
                 MmioBarChanged(index, 0, false);
             }
             if (shouldMap && !bar.mapped) {
-                mmioBus_->Register(address, bar.size, bar.mmio, barLock_);
+                mmioBus_->Register(address, bar.size, bar.mmio, bar.lock != nullptr ? bar.lock : barLock_);
                 VMM_DEBUG("PCI %04x:%04x BAR%u projeté à 0x%08x (%u octets).", config_[0] | (config_[1] << 8), config_[2] | (config_[3] << 8), index, address, bar.size);
                 bar.mappedBase = address;
                 bar.mapped = true;

@@ -2,7 +2,9 @@
 
 #include "boot/BootSources.h"
 #include "core/Log.h"
+#include "core/Vram.h"
 #include "devices/AcpiPm.h"
+#include "devices/BochsDisplay.h"
 #include "devices/IdeController.h"
 #include "devices/IoApic.h"
 #include "devices/LegacyDevices.h"
@@ -371,9 +373,22 @@ void Vm::BuildDevices()
     // then Linux drive the card from the first frame.
     const bool uefi = config_.firmware == Firmware::Uefi;
     if (config_.display == DisplayMode::Graphics && config_.virtioGpu && (framebuffer_ || uefi)) {
+        if (uefi) {
+            // virtio-vga: the firmware, GRUB and Linux efifb/simpledrm draw
+            // in a linear framebuffer (video RAM, BAR 0) until virtio_gpu.
+            // At least 16 MiB (QEMU's default), more for a large screen.
+            std::uint32_t vramBytes = 16u << 20;
+            while (vramBytes < static_cast<std::uint64_t>(config_.width) * config_.height * 4 && vramBytes < (256u << 20)) {
+                vramBytes <<= 1;
+            }
+            vram_ = std::make_unique<Vram>(*partition_, vramBytes);
+            bochs_ = std::make_unique<BochsDisplay>(vramBytes, config_.width, config_.height, *vga_, deviceLock_);
+            ioBus_.Register(0x1CE, 3, bochs_.get(), &deviceLock_); // Index/data ports (0x1D0: older alias).
+        }
         auto gpu = std::make_unique<VirtioGpu>(*memory_, placement(kVirtioGpuSlot, kVirtioGpuGsi), config_.width,
                                                config_.height, framebuffer_ ? framebuffer_->base : 0,
-                                               framebuffer_ ? memory_->FramebufferBytes() : 0, config_.gpu3d);
+                                               framebuffer_ ? memory_->FramebufferBytes() : 0, config_.gpu3d,
+                                               vram_.get(), bochs_.get());
         virtioGpu_ = gpu.get();
         virtioGpu_->SetShareAllowed(config_.gpuShare);
         pciBus_->Add(kVirtioGpuSlot, 0, gpu.get());
@@ -537,6 +552,9 @@ void Vm::SetupFirmware(const AcpiConfig& acpi)
     for (const auto& path : bootOrder) orderText += (orderText.empty() ? "" : ", ") + path;
     VMM_INFO("Firmware UEFI : ordre de démarrage %s.", orderText.c_str());
     ConfigureFwCfg(*fwCfg_, *memory_, config_.cpus, uuid, BuildAcpiTableSet(acpi), bootOrder);
+    // No 64-bit PCI window: OVMF places 64-bit BARs (virtio-vga's BAR 4)
+    // below 4 GiB, inside the window the ACPI tables give Linux.
+    fwCfg_->AddFile("opt/ovmf/X-PciMmio64Mb", {'0'});
     ioBus_.Register(FwCfg::kSelectorPort, 2, fwCfg_.get());
     ioBus_.Register(FwCfg::kDmaPort, 8, fwCfg_.get());
     if (config_.uefiDebug) {
@@ -935,16 +953,16 @@ bool Vm::WriteThumbnail(const std::filesystem::path& path, std::uint32_t maxWidt
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     if (virtioGpu_ == nullptr || !virtioGpu_->SnapshotScanout(pixels, width, height)) {
-        if (config_.display != DisplayMode::Graphics || !framebuffer_) return false;
-        // Boot framebuffer (vesafb/simpledrm) in guest memory, XRGB8888.
-        width = framebuffer_->width;
-        height = framebuffer_->height;
-        const auto* source = memory_->Framebuffer();
-        if (source == nullptr || width == 0 || height == 0) return false;
+        // Boot framebuffer (Linux direct: vesafb/simpledrm in guest memory;
+        // UEFI: VGA mode in the video RAM), XRGB8888.
+        const auto boot = Display();
+        if (boot.mode != DisplayMode::Graphics || boot.framebuffer == nullptr || boot.width == 0 || boot.height == 0) return false;
+        width = boot.width;
+        height = boot.height;
         pixels.resize(static_cast<std::size_t>(width) * height * 4);
         for (std::uint32_t row = 0; row < height; ++row) {
             std::memcpy(pixels.data() + static_cast<std::size_t>(row) * width * 4,
-                        source + static_cast<std::size_t>(row) * framebuffer_->stride, static_cast<std::size_t>(width) * 4);
+                        boot.framebuffer + static_cast<std::size_t>(row) * boot.stride, static_cast<std::size_t>(width) * 4);
         }
     }
     return WritePngThumbnail(pixels.data(), width, height, static_cast<std::size_t>(width) * 4, path, maxWidth);
@@ -997,6 +1015,16 @@ DisplaySnapshot Vm::Display() const
         snapshot.width = framebuffer_->width;
         snapshot.height = framebuffer_->height;
         snapshot.stride = framebuffer_->stride;
+    } else if (config_.display == DisplayMode::Graphics && bochs_ && vram_ &&
+               !(virtioGpu_ != nullptr && virtioGpu_->DriverScanoutSeen())) {
+        // UEFI: the VGA mode set by the firmware (stride and offset as programmed).
+        const auto mode = bochs_->CurrentMode();
+        if (mode.active) {
+            snapshot.framebuffer = vram_->Data() + mode.offset;
+            snapshot.width = mode.width;
+            snapshot.height = mode.height;
+            snapshot.stride = mode.stride;
+        }
     } else if (config_.display == DisplayMode::Text) {
         const DeviceGuard guard(deviceLock_);
         const auto start = vga_->StartOffset();
@@ -1008,6 +1036,23 @@ DisplaySnapshot Vm::Display() const
         snapshot.cursorVisible = vga_->CursorVisible();
     }
     return snapshot;
+}
+
+void Vm::FramebufferDirtyRows(DirtyRows& rows) const
+{
+    if (framebuffer_) {
+        memory_->FramebufferDirtyRows(framebuffer_->stride, framebuffer_->height, rows);
+        return;
+    }
+    // UEFI: once Linux's virtio-gpu driver has the screen, no more queries.
+    if (!bochs_ || !vram_ || (virtioGpu_ != nullptr && virtioGpu_->DriverScanoutSeen())) return;
+    const auto mode = bochs_->CurrentMode();
+    if (!mode.active) return;
+    if (mode.serial != vgaModeShown_) {
+        vgaModeShown_ = mode.serial; // New mode (size, stride, offset): all of it.
+        rows.Add(0, mode.height);
+    }
+    vram_->DirtyRows(mode.offset, mode.stride, mode.height, rows); // Only pitch x height.
 }
 
 void Vm::KeyboardScanCode(std::uint8_t code)

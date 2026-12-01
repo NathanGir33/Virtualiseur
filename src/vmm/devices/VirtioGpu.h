@@ -47,6 +47,13 @@ struct GpuCursor {
 // framebuffer: Linux then hands the screen over from simpledrm/simplefb to
 // virtio-gpu, as with a real graphics card.
 //
+// UEFI: the card is a virtio-vga, laid out as QEMU's: video RAM in BAR 0
+// (moved by the firmware, see Vram), Bochs display registers in BAR 2
+// (BochsDisplay), virtio transport in the 64-bit BAR 4. OVMF's QemuVideoDxe
+// drives the VGA side (linear GOP framebuffer for the firmware, GRUB and
+// Linux efifb/simpledrm); Linux's virtio_gpu takes the card over later and
+// removes those framebuffers itself.
+//
 // With `enable3d` and virglrenderer available, the device also offers
 // VIRTIO_GPU_F_VIRGL: the guest Mesa "virgl" driver then renders with the
 // host GPU through OpenGL. Every command then runs on the GPU thread, and
@@ -57,8 +64,13 @@ class VirtioGpu final : public VirtioModernDevice {
 public:
     VirtioGpu(const GuestMemory& memory, const VirtioPlacement& placement,
               std::uint32_t width, std::uint32_t height, std::uint64_t framebufferBase,
-              std::uint64_t framebufferBytes, bool enable3d);
+              std::uint64_t framebufferBytes, bool enable3d, class Vram* vram = nullptr,
+              class BochsDisplay* vga = nullptr);
     ~VirtioGpu() override;
+
+    // A guest driver has set a scanout (Linux's virtio_gpu): the VGA
+    // framebuffer is no longer the screen, for the life of the device.
+    bool DriverScanoutSeen() const noexcept { return driverScanout_.load(std::memory_order_acquire); }
 
     bool Accelerated() const noexcept { return virgl_ != nullptr; }
 
@@ -86,6 +98,7 @@ public:
     std::uint64_t Submits() const noexcept { return submits_.load(); }
 
 protected:
+    void RamBarChanged(std::uint32_t index, std::uint32_t base, bool mapped) override;
     std::uint64_t DeviceFeatures() const override { return virgl_ ? 1ull : 0; } // VIRTIO_GPU_F_VIRGL.
     std::uint8_t ReadDeviceConfig(std::uint32_t offset) override;
     void WriteDeviceConfig(std::uint32_t offset, std::uint8_t value) override;
@@ -201,6 +214,8 @@ private:
     std::shared_ptr<Resource> scanout_;
     Rect scanoutRect_{};
     bool scanoutActive_ = false;
+    class Vram* vram_ = nullptr;
+    std::atomic_bool driverScanout_ = false;
     bool fullCopy_ = true;
     DirtyRows dirty_; // Scanout rows flushed since the last copy.
     GpuCursor cursor_;

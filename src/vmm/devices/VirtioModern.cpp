@@ -19,9 +19,9 @@ constexpr std::uint16_t kCommandIntxDisable = 0x0400;
 
 VirtioModernDevice::VirtioModernDevice(std::uint16_t virtioType, std::uint8_t classCode, std::uint8_t subclass,
                                        const GuestMemory& memory, const VirtioPlacement& placement,
-                                       std::size_t queueCount)
+                                       std::size_t queueCount, const VirtioBars& bars)
     : PciFunction(0x1AF4, static_cast<std::uint16_t>(0x1040 + virtioType), classCode, subclass, 0x00, 0x01),
-      memory_(memory), queues_(queueCount), sink_(placement.sink), doorbellPartition_(placement.doorbells),
+      memory_(memory), queues_(queueCount), bars_(bars), sink_(placement.sink), doorbellPartition_(placement.doorbells),
       queueEvents_(queueCount, nullptr), doorbells_(queueCount, nullptr), gsi_(placement.gsi),
       queueConfig_(queueCount), msix_(queueCount + 1)
 {
@@ -36,23 +36,29 @@ VirtioModernDevice::VirtioModernDevice(std::uint16_t virtioType, std::uint8_t cl
     SetSubsystem(0x1AF4, static_cast<std::uint16_t>(0x40 + virtioType));
     SetInterrupt(static_cast<std::uint8_t>(placement.gsi), 1);
     config_[0x04] |= 0x04; // Bus master, as left by the firmware.
-    SetIoBar(0, placement.ioBase, 256, this);
-    SetMmioBar(1, placement.mmioBase, kMmioBarSize, this);
+    if (bars_.ioBar >= 0) SetIoBar(static_cast<std::uint32_t>(bars_.ioBar), placement.ioBase, 256, this);
+    if (bars_.mmio64) SetMmioBar64(bars_.mmioBar, placement.mmioBase, kMmioBarSize, this);
+    else SetMmioBar(bars_.mmioBar, placement.mmioBase, kMmioBarSize, this);
 
     // Capability list: common, notify, ISR, device configuration, MSI-X.
+    // The register file is in the I/O BAR, or at kRegisterOffset in the
+    // memory BAR when there is none.
+    const auto registerBar = static_cast<std::uint8_t>(bars_.ioBar >= 0 ? bars_.ioBar : static_cast<int>(bars_.mmioBar));
+    const std::uint32_t registers = bars_.ioBar >= 0 ? 0 : kRegisterOffset;
+    const auto memoryBar = static_cast<std::uint8_t>(bars_.mmioBar);
     config_[0x06] |= 0x10;
     config_[0x34] = 0x40;
-    AddCapability(0x40, 0x50, kCapCommon, 0, kCommonOffset, kCommonLength);
+    AddCapability(0x40, 0x50, kCapCommon, registerBar, registers + kCommonOffset, kCommonLength);
     if (doorbellPartition_ != nullptr) {
-        // One notification address per queue in BAR1, each with its doorbell.
-        AddCapability(0x50, 0x64, kCapNotify, 1, kDoorbellOffset,
+        // One notification address per queue in the memory BAR, each with its doorbell.
+        AddCapability(0x50, 0x64, kCapNotify, memoryBar, kDoorbellOffset,
                       static_cast<std::uint32_t>(queueCount * kDoorbellStride), 4);
         config_[0x60] = static_cast<std::uint8_t>(kDoorbellStride); // notify_off_multiplier.
     } else {
-        AddCapability(0x50, 0x64, kCapNotify, 0, kNotifyOffset, 2, 4); // notify_off_multiplier = 0.
+        AddCapability(0x50, 0x64, kCapNotify, registerBar, registers + kNotifyOffset, 2, 4); // notify_off_multiplier = 0.
     }
-    AddCapability(0x64, 0x74, kCapIsr, 0, kIsrOffset, 1);
-    AddCapability(0x74, kMsixCapability, kCapDevice, 0, kDeviceOffset, kDeviceLength);
+    AddCapability(0x64, 0x74, kCapIsr, registerBar, registers + kIsrOffset, 1);
+    AddCapability(0x74, kMsixCapability, kCapDevice, registerBar, registers + kDeviceOffset, kDeviceLength);
 
     auto* msix = &config_[kMsixCapability];
     msix[0] = 0x11;
@@ -61,8 +67,8 @@ VirtioModernDevice::VirtioModernDevice(std::uint16_t virtioType, std::uint8_t cl
     msix[2] = static_cast<std::uint8_t>(tableSize);
     msix[3] = static_cast<std::uint8_t>(tableSize >> 8);
     writeMask_[kMsixCapability + 3] = 0xC0; // MSI-X Enable, Function Mask.
-    const std::uint32_t table = kMsixTableOffset | 1; // BIR 1.
-    const std::uint32_t pba = kMsixPbaOffset | 1;
+    const std::uint32_t table = kMsixTableOffset | bars_.mmioBar; // BIR: the memory BAR.
+    const std::uint32_t pba = kMsixPbaOffset | bars_.mmioBar;
     for (int byte = 0; byte < 4; ++byte) {
         msix[4 + byte] = static_cast<std::uint8_t>(table >> (byte * 8));
         msix[8 + byte] = static_cast<std::uint8_t>(pba >> (byte * 8));
@@ -105,12 +111,24 @@ void VirtioModernDevice::AddCapability(std::uint8_t position, std::uint8_t next,
     }
 }
 
-// --- BAR0: virtio registers ----------------------------------------------------------------------
+// --- Register file (I/O BAR, or the memory BAR at kRegisterOffset) ------------------------------
 
 std::uint32_t VirtioModernDevice::IoRead(std::uint16_t port, std::uint8_t size)
 {
-    const auto barBase = static_cast<std::uint16_t>((config_[0x10] | (config_[0x11] << 8)) & 0xFFFC);
-    const auto offset = static_cast<std::uint32_t>(port - barBase);
+    const auto at = 0x10 + bars_.ioBar * 4;
+    const auto barBase = static_cast<std::uint16_t>((config_[at] | (config_[at + 1] << 8)) & 0xFFFC);
+    return RegisterRead(static_cast<std::uint32_t>(port - barBase), size);
+}
+
+void VirtioModernDevice::IoWrite(std::uint16_t port, std::uint8_t size, std::uint32_t value)
+{
+    const auto at = 0x10 + bars_.ioBar * 4;
+    const auto barBase = static_cast<std::uint16_t>((config_[at] | (config_[at + 1] << 8)) & 0xFFFC);
+    RegisterWrite(static_cast<std::uint32_t>(port - barBase), size, value);
+}
+
+std::uint32_t VirtioModernDevice::RegisterRead(std::uint32_t offset, std::uint8_t size)
+{
     if (offset < kCommonOffset + kCommonLength) return ReadCommon(offset, size);
     if (offset == kIsrOffset) {
         const auto value = isr_;
@@ -128,10 +146,8 @@ std::uint32_t VirtioModernDevice::IoRead(std::uint16_t port, std::uint8_t size)
     return 0;
 }
 
-void VirtioModernDevice::IoWrite(std::uint16_t port, std::uint8_t size, std::uint32_t value)
+void VirtioModernDevice::RegisterWrite(std::uint32_t offset, std::uint8_t size, std::uint32_t value)
 {
-    const auto barBase = static_cast<std::uint16_t>((config_[0x10] | (config_[0x11] << 8)) & 0xFFFC);
-    const auto offset = static_cast<std::uint32_t>(port - barBase);
     if (offset < kCommonOffset + kCommonLength) {
         WriteCommon(offset, size, value);
     } else if (offset == kNotifyOffset) {
@@ -368,7 +384,12 @@ void VirtioModernDevice::WriteMsixDword(std::uint32_t offset, std::uint32_t valu
 
 std::uint64_t VirtioModernDevice::MmioRead(std::uint64_t address, std::uint8_t size)
 {
-    const auto offset = static_cast<std::uint32_t>(address - MmioBarBase(1));
+    const auto offset = static_cast<std::uint32_t>(address - MmioBarBase(bars_.mmioBar));
+    if (bars_.ioBar < 0 && offset >= kRegisterOffset && offset < kRegisterOffset + 0x100) {
+        std::uint64_t value = RegisterRead(offset - kRegisterOffset, size < 4 ? size : 4);
+        if (size == 8) value |= static_cast<std::uint64_t>(RegisterRead(offset - kRegisterOffset + 4, 4)) << 32;
+        return value;
+    }
     if (offset >= kDoorbellOffset) return 0;
     const auto aligned = offset & ~3u;
     std::uint64_t value = ReadMsixDword(aligned);
@@ -379,7 +400,14 @@ std::uint64_t VirtioModernDevice::MmioRead(std::uint64_t address, std::uint8_t s
 
 void VirtioModernDevice::MmioWrite(std::uint64_t address, std::uint8_t size, std::uint64_t value)
 {
-    const auto offset = static_cast<std::uint32_t>(address - MmioBarBase(1));
+    const auto offset = static_cast<std::uint32_t>(address - MmioBarBase(bars_.mmioBar));
+    if (bars_.ioBar < 0 && offset >= kRegisterOffset && offset < kRegisterOffset + 0x100) {
+        // 64-bit queue addresses may come as one 8-byte write.
+        RegisterWrite(offset - kRegisterOffset, size < 4 ? size : 4, static_cast<std::uint32_t>(value));
+        if (size == 8) RegisterWrite(offset - kRegisterOffset + 4, 4, static_cast<std::uint32_t>(value >> 32));
+        return;
+    }
+    if (offset >= kRegisterOffset) return;
     if (offset >= kDoorbellOffset) {
         // A kick the doorbell did not catch (registration refused): an MMIO
         // exit instead, handled here on the vCPU.
@@ -410,13 +438,13 @@ void VirtioModernDevice::ArmDoorbells()
         if (stopEvent_ == nullptr) stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         notifyThread_ = std::jthread([this](std::stop_token stop) { NotifyThread(stop); });
     }
-    if (const auto base = MmioBarBase(1); base != 0) RegisterDoorbells(base);
+    if (const auto base = MmioBarBase(bars_.mmioBar); base != 0) RegisterDoorbells(base);
 }
 
 void VirtioModernDevice::MmioBarChanged(std::uint32_t index, std::uint32_t base, bool mapped)
 {
-    // The guest moved BAR1: the doorbells follow it.
-    if (index != 1 || !doorbellsArmed_) return;
+    // The guest moved the memory BAR: the doorbells follow it.
+    if (index != bars_.mmioBar || !doorbellsArmed_) return;
     UnregisterDoorbells();
     if (mapped) RegisterDoorbells(base);
 }

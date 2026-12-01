@@ -32,6 +32,8 @@
 
 namespace vmm {
 
+class BochsDisplay;
+class Vram;
 class IoApic;
 class Pic8259Pair;
 class Pit8254;
@@ -202,11 +204,10 @@ public:
     // `state` is "frozen" or "crash"; `detail` says how, in French.
     std::uint32_t TakeLiveSnapshot(const std::wstring& name, std::string& state, std::string& detail);
     DisplaySnapshot Display() const;
-    // Adds the boot framebuffer rows changed since the previous call.
-    void FramebufferDirtyRows(DirtyRows& rows) const
-    {
-        if (framebuffer_) memory_->FramebufferDirtyRows(framebuffer_->stride, framebuffer_->height, rows);
-    }
+    // Adds the boot framebuffer rows changed since the previous call: the
+    // Linux direct framebuffer, or (UEFI) the video RAM window of the VGA
+    // mode, until the guest's virtio-gpu driver takes the screen.
+    void FramebufferDirtyRows(DirtyRows& rows) const;
 
     // virtio-gpu screen (thread-safe). CopyGpuScanout returns false while
     // the guest shows the boot framebuffer instead.
@@ -303,6 +304,11 @@ private:
     std::unique_ptr<Ps2Controller> ps2_;
     std::unique_ptr<AcpiPm> acpi_;
     std::unique_ptr<PciBus> pciBus_;
+    // UEFI virtio-vga: video RAM and Bochs display registers (destroyed
+    // after the PCI functions that use them).
+    std::unique_ptr<Vram> vram_;
+    std::unique_ptr<BochsDisplay> bochs_;
+    mutable std::uint64_t vgaModeShown_ = 0; // BochsDisplay::Mode::serial last drawn.
     std::vector<std::unique_ptr<PciFunction>> pciFunctions_;
     IdeController* ide_ = nullptr;
     VirtioBlk* virtioBlk_ = nullptr;

@@ -24,6 +24,16 @@ struct VirtioPlacement {
     virtualiseur::whp::Partition* doorbells = nullptr;
 };
 
+// Which BARs hold the transport. Default: registers in I/O BAR0, MSI-X and
+// doorbells in 32-bit memory BAR1. Without an I/O BAR (`ioBar` < 0), the
+// registers move into the memory BAR at kRegisterOffset (virtio-vga, whose
+// BAR0 and BAR2 belong to the VGA side, as QEMU lays it out).
+struct VirtioBars {
+    int ioBar = 0;
+    std::uint32_t mmioBar = 1;
+    bool mmio64 = false; // 64-bit prefetchable memory BAR (slots mmioBar and mmioBar + 1).
+};
+
 // Modern (virtio 1.0, non-transitional) virtio-pci transport.
 //
 // The configuration structures are exposed through PCI vendor capabilities
@@ -54,7 +64,8 @@ public:
     static constexpr std::uint32_t kMmioBarSize = 0x4000;
 
     VirtioModernDevice(std::uint16_t virtioType, std::uint8_t classCode, std::uint8_t subclass,
-                       const GuestMemory& memory, const VirtioPlacement& placement, std::size_t queueCount);
+                       const GuestMemory& memory, const VirtioPlacement& placement, std::size_t queueCount,
+                       const VirtioBars& bars = {});
     ~VirtioModernDevice() override;
 
     void Shutdown() override;
@@ -117,7 +128,13 @@ private:
     static constexpr std::uint32_t kMsixPbaOffset = 0x0800;
     static constexpr std::uint32_t kDoorbellOffset = 0x1000;
     static constexpr std::uint32_t kDoorbellStride = 4;
+    static constexpr std::uint32_t kRegisterOffset = 0x2000; // Registers in the memory BAR (no I/O BAR).
     static constexpr std::uint16_t kNoVector = 0xFFFF;
+
+    // The 256-byte register file (common, ISR, notify, device), wherever it is.
+    std::uint32_t RegisterRead(std::uint32_t offset, std::uint8_t size);
+    void RegisterWrite(std::uint32_t offset, std::uint8_t size, std::uint32_t value);
+    VirtioBars bars_;
 
     struct QueueConfig {
         std::uint16_t size = VirtQueue::kSize;

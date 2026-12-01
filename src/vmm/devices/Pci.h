@@ -27,11 +27,20 @@ public:
     // Declares an I/O BAR decoded by `handler`. `size` is a power of two >= 4.
     void SetIoBar(std::uint32_t index, std::uint16_t base, std::uint16_t size, IoDevice* handler);
     // Declares a 32-bit memory BAR decoded by `handler` (MMIO exits). `size`
-    // is a power of two >= 4 KiB.
-    void SetMmioBar(std::uint32_t index, std::uint32_t base, std::uint32_t size, MmioDevice* handler);
+    // is a power of two >= 4 KiB. `lock`: taken around its accesses instead
+    // of the function's BAR lock.
+    void SetMmioBar(std::uint32_t index, std::uint32_t base, std::uint32_t size, MmioDevice* handler,
+                    DeviceLock* lock = nullptr);
+    // Declares a 64-bit prefetchable memory BAR (slots `index` and
+    // `index + 1`) decoded by `handler`. It is mapped only below 4 GiB (the
+    // firmware is given no 64-bit PCI window, see Vm::SetupFirmware).
+    void SetMmioBar64(std::uint32_t index, std::uint32_t base, std::uint32_t size, MmioDevice* handler);
     // Declares a 32-bit memory BAR backed by guest RAM mapped at a fixed
     // address (no decoding by the VMM). `size` is a power of two >= 16.
     void SetMemoryBar(std::uint32_t index, std::uint32_t base, std::uint32_t size, bool prefetchable);
+    // Declares a 32-bit memory BAR backed by device memory the guest moves
+    // (video RAM): RamBarChanged maps and unmaps it. Unassigned at first.
+    void SetRamBar(std::uint32_t index, std::uint32_t size, bool prefetchable);
     void SetSubsystem(std::uint16_t vendor, std::uint16_t device);
     void SetInterrupt(std::uint8_t line, std::uint8_t pin);
     void SetMultiFunction() noexcept { config_[0x0E] |= 0x80; }
@@ -48,6 +57,9 @@ public:
 protected:
     // Called after an MMIO BAR is mapped at `base` or unmapped.
     virtual void MmioBarChanged(std::uint32_t /*index*/, std::uint32_t /*base*/, bool /*mapped*/) {}
+    // A RAM BAR (SetRamBar) is to be mapped at `base`, or unmapped from it.
+    // Never called with a sizing value (all ones) nor without memory decoding.
+    virtual void RamBarChanged(std::uint32_t /*index*/, std::uint32_t /*base*/, bool /*mapped*/) {}
     // Current guest-physical base of an MMIO BAR, 0 when not decoded.
     std::uint32_t MmioBarBase(std::uint32_t index) const noexcept
     {
@@ -62,8 +74,11 @@ private:
         std::uint32_t size = 0;
         std::uint32_t mappedBase = 0;
         bool mapped = false;
+        bool is64 = false; // Upper half in the next slot.
+        bool ram = false;  // SetRamBar.
         IoDevice* io = nullptr;
         MmioDevice* mmio = nullptr;
+        DeviceLock* lock = nullptr; // Instead of barLock_.
     };
     void RemapBars();
     // The BAR holds the sizing pattern (all writable address bits set).

@@ -75,6 +75,7 @@
     <ClCompile Include="Vm.cpp" />
     <ClCompile Include="core\Log.cpp" />
     <ClCompile Include="core\GuestMemory.cpp" />
+    <ClCompile Include="core\Vram.cpp" />
     <ClCompile Include="core\SharedGpu.cpp" />
     <ClCompile Include="core\Thumbnail.cpp" />
     <ClCompile Include="devices\AcpiPm.cpp" />
@@ -86,6 +87,7 @@
     <ClCompile Include="devices\Virtio.cpp" />
     <ClCompile Include="devices\VirtioBlk.cpp" />
     <ClCompile Include="devices\VirtioRng.cpp" />
+    <ClCompile Include="devices\BochsDisplay.cpp" />
     <ClCompile Include="devices\VirtioNet.cpp" />
     <ClCompile Include="devices\VirtioModern.cpp" />
     <ClCompile Include="devices\VirtioGpu.cpp" />
@@ -117,6 +119,7 @@
     <ClInclude Include="core\Bus.h" />
     <ClInclude Include="core\Log.h" />
     <ClInclude Include="core\GuestMemory.h" />
+    <ClInclude Include="core\Vram.h" />
     <ClInclude Include="core\DirtyRows.h" />
     <ClInclude Include="core\SharedGpu.h" />
     <ClInclude Include="devices\AcpiPm.h" />
@@ -128,6 +131,7 @@
     <ClInclude Include="devices\Virtio.h" />
     <ClInclude Include="devices\VirtioBlk.h" />
     <ClInclude Include="devices\VirtioRng.h" />
+    <ClInclude Include="devices\BochsDisplay.h" />
     <ClInclude Include="devices\VirtioNet.h" />
     <ClInclude Include="devices\VirtioModern.h" />
     <ClInclude Include="devices\VirtioGpu.h" />

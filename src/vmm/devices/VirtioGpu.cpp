@@ -1,6 +1,8 @@
 #include "VirtioGpu.h"
 
 #include "../core/Log.h"
+#include "../core/Vram.h"
+#include "BochsDisplay.h"
 
 #include <algorithm>
 #include <cstring>
@@ -87,14 +89,22 @@ void SwapRedBlue(std::uint8_t* pixels, std::size_t count)
 
 VirtioGpu::VirtioGpu(const GuestMemory& memory, const VirtioPlacement& placement,
                      std::uint32_t width, std::uint32_t height,
-                     std::uint64_t framebufferBase, std::uint64_t framebufferBytes, bool enable3d)
+                     std::uint64_t framebufferBase, std::uint64_t framebufferBytes, bool enable3d, Vram* vram,
+                     BochsDisplay* vga)
     // With a linear framebuffer (BAR 2, Linux direct boot) the card is a VGA
     // controller (03/00); without one (UEFI) it is "other display" (03/80),
     // like QEMU's virtio-gpu-pci: EDK2's Virtio10Dxe leaves a VGA-class
     // 1AF4:1050 to QemuVideoDxe (virtio-vga), and VirtioGpuDxe never sees it.
-    : VirtioModernDevice(16, 0x03, framebufferBytes != 0 ? 0x00 : 0x80, memory, placement, 2),
-      displayWidth_(width), displayHeight_(height)
+    // UEFI with a VGA side (vram): virtio-vga, VGA class, transport in BAR 4.
+    : VirtioModernDevice(16, 0x03, framebufferBytes != 0 || vram != nullptr ? 0x00 : 0x80, memory, placement, 2,
+                         vram != nullptr ? VirtioBars{-1, 4, true} : VirtioBars{}),
+      displayWidth_(width), displayHeight_(height), vram_(vram)
 {
+    if (vram != nullptr) {
+        SetRamBar(0, vram->Size(), true);
+        // Under the VM-wide lock, as the VGA ports it shares registers with.
+        SetMmioBar(2, 0, BochsDisplay::kMmioSize, vga, &vga->Lock());
+    }
     if (framebufferBytes != 0) {
         std::uint32_t barSize = 1u << 20;
         while (barSize < framebufferBytes && barSize < (1u << 30)) barSize <<= 1;
@@ -136,6 +146,14 @@ VirtioGpu::~VirtioGpu()
         if (event != nullptr) CloseHandle(event);
         event = nullptr;
     }
+}
+
+void VirtioGpu::RamBarChanged(std::uint32_t index, std::uint32_t base, bool mapped)
+{
+    // The firmware placed (or moved) the video RAM: it follows BAR 0.
+    if (index != 0 || vram_ == nullptr) return;
+    if (mapped) vram_->Map(base);
+    else vram_->Unmap();
 }
 
 // --- Device configuration ------------------------------------------------------------------------
@@ -483,6 +501,9 @@ std::uint32_t VirtioGpu::SetScanout(const std::vector<std::uint8_t>& request)
         static_cast<std::uint64_t>(rect.y) + rect.height > resource->height) {
         return kRespErrInvalidParameter;
     }
+    if (!driverScanout_.exchange(true) && vram_ != nullptr) {
+        VMM_INFO("virtio-gpu : le pilote invité prend l'écran, fin de l'affichage VGA (pages modifiées plus suivies).");
+    }
     const std::lock_guard lock(displayMutex_);
     if (!scanoutActive_) {
         VMM_INFO("virtio-gpu: affichage %ux%u activé par le pilote invité.", rect.width, rect.height);
@@ -785,6 +806,9 @@ std::uint32_t VirtioGpu::Execute3dControl(Command& command)
             static_cast<std::uint64_t>(rect.x) + rect.width > info.width ||
             static_cast<std::uint64_t>(rect.y) + rect.height > info.height) {
             return kRespErrInvalidParameter;
+        }
+        if (!driverScanout_.exchange(true) && vram_ != nullptr) {
+            VMM_INFO("virtio-gpu : le pilote invité prend l'écran (3D), fin de l'affichage VGA (pages modifiées plus suivies).");
         }
         // The guest flips between several buffers: the host image is reused
         // and only the flushed (damaged) rectangles are read back.
