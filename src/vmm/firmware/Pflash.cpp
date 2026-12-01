@@ -273,9 +273,37 @@ bool FirmwareFlash::Flush()
     }
 }
 
-bool FirmwareFlash::WriteStore(const std::vector<std::uint8_t>& data)
+bool FirmwareFlash::CopyStore(const std::filesystem::path& target)
 {
-    auto temporary = varsPath_;
+    // Under writeMutex_: no write-back runs meanwhile, and the copy is exactly
+    // what vars.fd holds once the pending changes are written.
+    const std::lock_guard writing(writeMutex_);
+    std::vector<std::uint8_t> copy;
+    bool pending = false;
+    {
+        const DeviceGuard device(lock_);
+        const std::lock_guard state(flushMutex_);
+        pending = dirty_;
+        dirty_ = false;
+        copy.assign(vars_, vars_ + varsSize_);
+    }
+    if (pending && !WriteStore(copy)) {
+        const std::lock_guard state(flushMutex_);
+        dirty_ = true;
+        return false;
+    }
+    if (!WriteAtomically(target, copy)) {
+        VMM_WARN("Firmware UEFI : copie des variables vers %s impossible (erreur %lu).", target.string().c_str(), GetLastError());
+        return false;
+    }
+    VMM_INFO("Firmware UEFI : variables copiées pour l'instantané (%s)%s.", target.filename().string().c_str(),
+             pending ? ", écritures en attente enregistrées d'abord" : "");
+    return true;
+}
+
+bool FirmwareFlash::WriteAtomically(const std::filesystem::path& path, const std::vector<std::uint8_t>& data)
+{
+    auto temporary = path;
     temporary += L".tmp";
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     bool ok = file != INVALID_HANDLE_VALUE;
@@ -285,10 +313,19 @@ bool FirmwareFlash::WriteStore(const std::vector<std::uint8_t>& data)
              FlushFileBuffers(file);
         CloseHandle(file);
     }
-    ok = ok && MoveFileExW(temporary.c_str(), varsPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    ok = ok && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!ok) {
-        VMM_WARN("Firmware UEFI : écriture de %s impossible (erreur %lu).", varsPath_.string().c_str(), GetLastError());
+        const DWORD error = GetLastError();
         DeleteFileW(temporary.c_str());
+        SetLastError(error);
+    }
+    return ok;
+}
+
+bool FirmwareFlash::WriteStore(const std::vector<std::uint8_t>& data)
+{
+    if (!WriteAtomically(varsPath_, data)) {
+        VMM_WARN("Firmware UEFI : écriture de %s impossible (erreur %lu).", varsPath_.string().c_str(), GetLastError());
         return false;
     }
     VMM_DEBUG("Firmware UEFI : variables écrites dans %s.", varsPath_.filename().string().c_str());

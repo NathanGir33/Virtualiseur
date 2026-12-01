@@ -15,6 +15,7 @@
 
 #include "Dialogs.h"
 #include "Ui.h"
+#include "UpdateCheck.h"
 #include "VmLibrary.h"
 #include "DiskLayer.h"
 #include "DiskSnapshots.h"
@@ -24,7 +25,9 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -60,6 +63,8 @@ enum CommandId : int {
     IdImport,
     IdExport,
     IdGuestTools,
+    IdCheckUpdates,
+    IdAutoUpdateCheck,
 };
 
 COLORREF ToolbarColor(int id, bool paused = false);
@@ -68,6 +73,7 @@ constexpr UINT_PTR kStatusTimer = 1;
 constexpr int kToolbarHeight = 74;
 constexpr int kListWidth = 290;
 constexpr UINT kOpenSettingsMessage = WM_APP + 1; // wParam: settings page.
+constexpr UINT kUpdateResultMessage = WM_APP + 2; // wParam: asked by the user; lParam: update::Result* (to delete).
 constexpr int kSnapshotsCard = 1000; // Card "page" that opens the snapshots window.
 
 HINSTANCE g_instance = nullptr;
@@ -76,6 +82,9 @@ HWND g_list = nullptr;
 HWND g_details = nullptr;
 HWND g_status = nullptr;
 HMENU g_menu = nullptr;
+HMENU g_helpMenu = nullptr;
+bool g_updateChecking = false;
+std::optional<manager::update::Result> g_updateAvailable; // A newer release found.
 HACCEL g_accelerators = nullptr;
 std::map<int, HWND> g_buttons;
 std::vector<VmEntry> g_vms;
@@ -264,6 +273,9 @@ void PollStates()
             vm.spiceAgent = spiceAgent;
             changed = true;
         }
+        // The VM writes the ISO and cable it changes to vm.ini: the details
+        // follow, and a later save of the settings keeps them.
+        if ((state != RunState::Stopped || vm.state != RunState::Stopped) && ReloadHotSettings(vm)) changed = true;
         if (state != vm.state) {
             if (state == RunState::Stopped) RefreshDiskInfo(vm); // The disk grew while running.
             vm.state = state;
@@ -676,12 +688,13 @@ void ResetVm()
 
 void ShowAbout()
 {
+    const auto instruction = L"Virtualiseur " + manager::update::ToString(manager::update::CurrentVersion());
     TASKDIALOGCONFIG config{sizeof(config)};
     config.hwndParent = g_window;
     config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION | TDF_ENABLE_HYPERLINKS;
     config.pszWindowTitle = L"À propos de Virtualiseur";
     config.pszMainIcon = TD_INFORMATION_ICON;
-    config.pszMainInstruction = L"Virtualiseur 0.2";
+    config.pszMainInstruction = instruction.c_str();
     config.pszContent =
         L"Hyperviseur de type 2 pour Windows, construit sur Windows Hypervisor Platform.\n\n"
         L"Périphériques : virtio-gpu (3D virgl), virtio-sound, virtio-net (NAT libslirp), virtio-blk, "
@@ -689,6 +702,93 @@ void ShowAbout()
         L"Raccourcis : Ctrl+N nouvelle machine, Ctrl+S configuration, Entrée démarrer, Suppr supprimer, F5 actualiser.";
     config.dwCommonButtons = TDCBF_OK_BUTTON;
     TaskDialogIndirect(&config, nullptr, nullptr, nullptr);
+}
+
+// ---- Update check -------------------------------------------------------
+// GitHub's latest release, read on a background thread (WinHTTP, a few
+// seconds at most); the result comes back as kUpdateResultMessage. The
+// automatic check at start-up stays silent unless a newer version exists.
+
+bool AutoUpdateCheck()
+{
+    return GetPrivateProfileIntW(L"manager", L"update_check", 1, g_settingsFile.c_str()) != 0;
+}
+
+void StartUpdateCheck(bool asked)
+{
+    if (g_updateChecking) return;
+    g_updateChecking = true;
+    if (asked) SetStatus(L"Recherche d'une mise à jour…");
+    std::thread([window = g_window, asked, current = manager::update::CurrentVersion()] {
+        auto* result = new manager::update::Result(manager::update::Check(current));
+        if (!PostMessageW(window, kUpdateResultMessage, asked ? 1 : 0, reinterpret_cast<LPARAM>(result))) delete result;
+    }).detach();
+}
+
+HRESULT CALLBACK UpdateDialogCallback(HWND, UINT notification, WPARAM, LPARAM lParam, LONG_PTR)
+{
+    if (notification == TDN_HYPERLINK_CLICKED) {
+        const auto* url = reinterpret_cast<const wchar_t*>(lParam);
+        if (manager::update::IsTrustedReleaseUrl(url)) ShellExecuteW(g_window, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    return S_OK;
+}
+
+void OfferUpdate(const manager::update::Result& result)
+{
+    using namespace manager::update;
+    const auto& release = result.release;
+    const auto instruction = L"Virtualiseur " + ToString(release.version) + L" est disponible";
+    const auto content = L"Vous avez la version " + ToString(result.current) +
+                         L". Téléchargez l'installateur, puis lancez-le : il met Virtualiseur à jour sur place, en gardant vos "
+                         L"machines virtuelles et vos réglages (éteignez d'abord les machines en marche).\n\n<a href=\"" +
+                         release.page + L"\">Nouveautés de la version " + ToString(release.version) + L"</a>";
+    const TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Télécharger l'installateur"}, {IDCANCEL, L"Plus tard"}};
+    TASKDIALOGCONFIG config{sizeof(config)};
+    config.hwndParent = g_window;
+    config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION | TDF_ENABLE_HYPERLINKS;
+    config.pszWindowTitle = L"Mise à jour de Virtualiseur";
+    config.pszMainIcon = TD_INFORMATION_ICON;
+    config.pszMainInstruction = instruction.c_str();
+    config.pszContent = content.c_str();
+    config.pButtons = buttons;
+    config.cButtons = static_cast<UINT>(std::size(buttons));
+    config.nDefaultButton = IDOK;
+    config.pfCallback = UpdateDialogCallback;
+    int pressed = 0;
+    if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr)) || pressed != IDOK) return;
+    // Checked again here, whatever the parser let through: only the project's releases.
+    const auto& url = !release.installerUrl.empty() ? release.installerUrl : release.page;
+    if (!IsTrustedReleaseUrl(url)) {
+        SetStatus(L"Adresse de téléchargement refusée : elle n'appartient pas aux releases de Virtualiseur.");
+        return;
+    }
+    ShellExecuteW(g_window, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    SetStatus(L"Téléchargement de Virtualiseur " + ToString(release.version) + L" ouvert dans le navigateur.");
+}
+
+void OnUpdateResult(bool asked, const manager::update::Result& result)
+{
+    using namespace manager::update;
+    g_updateChecking = false;
+    if (result.status == Status::Available) {
+        g_updateAvailable = result;
+        const auto item = L"&Mettre à jour vers la version " + ToString(result.release.version) + L"…";
+        ModifyMenuW(g_helpMenu, IdCheckUpdates, MF_BYCOMMAND | MF_STRING, IdCheckUpdates, item.c_str());
+        SetStatus(L"Virtualiseur " + ToString(result.release.version) + L" est disponible : Aide → Mettre à jour.");
+        if (asked) OfferUpdate(result);
+        return;
+    }
+    if (!asked) return; // Start-up check: silent when up to date or offline.
+    if (result.status == Status::UpToDate) {
+        SetStatus(L"Virtualiseur est à jour.");
+        Inform(L"Mise à jour de Virtualiseur", L"Virtualiseur est à jour",
+               L"Vous avez la version " + ToString(result.current) + L", la plus récente publiée (" + result.release.tag + L").");
+    } else {
+        SetStatus(L"Recherche de mise à jour impossible : " + result.error + L".");
+        Inform(L"Mise à jour de Virtualiseur", L"Recherche impossible",
+               result.error + L".\n\nVérifiez la connexion à Internet, ou consultez la page des releases sur GitHub.");
+    }
 }
 
 void ShowContextMenu(POINT screen)
@@ -817,6 +917,10 @@ std::vector<DetailCard> BuildCards(const VmEntry& vm)
     default:
         network.push_back({L"Carte 1", NetworkModeText(c.network)});
         break;
+    }
+    // Unplugged from the machine's window (Périphériques): kept for the next starts.
+    if (c.network != NetworkMode::None && c.network != NetworkMode::Disconnected && !c.cableConnected) {
+        network.push_back({L"Câble", L"Débranché (menu Périphériques de la machine)", color::kOrange});
     }
     if (c.network != NetworkMode::None) network.push_back({L"Adresse MAC", c.mac});
     if ((c.network == NetworkMode::Nat || c.network == NetworkMode::HostOnly) && !c.forwards.empty()) {
@@ -1328,7 +1432,11 @@ void CreateControls(HWND window)
     AppendMenuW(view, MF_STRING, IdThemeDark, L"Thème &sombre");
     AppendMenuW(g_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"A&ffichage");
     HMENU help = CreatePopupMenu();
+    AppendMenuW(help, MF_STRING, IdCheckUpdates, L"Rechercher une &mise à jour…");
+    AppendMenuW(help, MF_STRING | (AutoUpdateCheck() ? MF_CHECKED : 0), IdAutoUpdateCheck, L"Rechercher au &démarrage");
+    AppendMenuW(help, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(help, MF_STRING, IdAbout, L"À &propos de Virtualiseur");
+    g_helpMenu = help;
     AppendMenuW(g_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"&Aide");
     SetMenu(window, g_menu);
 
@@ -1389,6 +1497,16 @@ void OnCommand(int id)
         break;
     case IdExit: PostMessageW(g_window, WM_CLOSE, 0, 0); break;
     case IdAbout: ShowAbout(); break;
+    case IdCheckUpdates:
+        if (g_updateAvailable) OfferUpdate(*g_updateAvailable);
+        else StartUpdateCheck(true);
+        break;
+    case IdAutoUpdateCheck: {
+        const bool enabled = !AutoUpdateCheck();
+        WritePrivateProfileStringW(L"manager", L"update_check", enabled ? L"1" : L"0", g_settingsFile.c_str());
+        CheckMenuItem(g_helpMenu, IdAutoUpdateCheck, MF_BYCOMMAND | (enabled ? MF_CHECKED : MF_UNCHECKED));
+        break;
+    }
     case IdThemeSystem: ApplyTheme(ui::Theme::System, true); break;
     case IdThemeLight: ApplyTheme(ui::Theme::Light, true); break;
     case IdThemeDark: ApplyTheme(ui::Theme::Dark, true); break;
@@ -1433,6 +1551,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
                                     : L"Prêt. " + std::to_wstring(g_vms.size()) + L" machine(s) dans " + g_library.wstring());
         }
         Layout();
+        if (AutoUpdateCheck()) StartUpdateCheck(false);
         return 0;
     }
     case WM_SIZE:
@@ -1518,6 +1637,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             return 0;
         }
         break;
+    case kUpdateResultMessage: {
+        const std::unique_ptr<manager::update::Result> result(reinterpret_cast<manager::update::Result*>(lParam));
+        OnUpdateResult(wParam != 0, *result);
+        return 0;
+    }
     case kOpenSettingsMessage:
         if (static_cast<int>(wParam) == kSnapshotsCard) OpenSnapshots();
         else OpenSettings(static_cast<int>(wParam));

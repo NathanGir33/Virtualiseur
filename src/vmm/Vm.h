@@ -110,6 +110,9 @@ struct VmConfig {
     Firmware firmware = Firmware::LinuxDirect;
     std::filesystem::path uefiCode; // OVMF_CODE (default: firmware\OVMF_CODE_4M.fd next to the VMM).
     std::filesystem::path uefiVars; // The VM's variable store (created from OVMF_VARS_4M.fd if missing).
+    // The machine's vm.ini (manager): the ISO and cable changed while it runs
+    // are written there at once, for its next start. Empty: not kept.
+    std::filesystem::path settingsFile;
     bool uefiDebug = false;         // OVMF debug log (port 0x402) in the VMM log.
     std::array<std::uint8_t, 16> uuid{}; // SMBIOS/fw_cfg UUID (zero: derived from the name).
 };
@@ -168,6 +171,9 @@ public:
     void SetCableConnected(bool connected);
     bool CableConnected() const;
     VmConfig CurrentConfig() const;
+    // Writes the ISO and cable state to config.settingsFile (if any), from
+    // the current state: whichever thread writes last writes the latest.
+    void SaveHotSettings();
     // Guest clock: checks it now through qemu-guest-agent (when the guest runs it).
     void SyncGuestTime(const char* reason);
     // Guest agents, from their virtio-serial ports and the handshake each one
@@ -286,6 +292,7 @@ private:
     std::optional<FramebufferInfo> framebuffer_;
 
     mutable DeviceLock deviceLock_;
+    std::mutex settingsMutex_; // SaveHotSettings: one write of vm.ini at a time (then the named mutex).
     IoBus ioBus_;
     MmioBus mmioBus_;
     std::unique_ptr<IoApic> ioApic_;

@@ -60,6 +60,9 @@ void PrintUsage()
         "  --fullscreen              Ouvre la fenêtre en plein écran (Ctrl droit + F pour en sortir)\n"
         "  --audio on|off            Carte son virtio-sound vers la sortie audio de Windows (défaut on)\n"
         "  --mic on|off              Micro de l'hôte enregistré par l'invité ; sinon il reçoit du silence (défaut off)\n"
+        "  --cable on|off            Câble réseau branché au démarrage (défaut on)\n"
+        "  --vm-ini <fichier>        vm.ini de la machine : l'ISO et le câble changés pendant qu'elle tourne y sont\n"
+        "                            enregistrés aussitôt (clés iso et cable), pour le démarrage suivant\n"
         "  --share <tag>=<dossier>[,ro]  Dossier Windows partagé en virtio-9p (3 au plus), monté sur /mnt/<tag>\n"
         "                            par les outils invité (CD) ou à défaut par qemu-guest-agent\n"
         "  --snapshot list|take <nom>|restore <n>|delete <n>\n"
@@ -240,6 +243,13 @@ Options ParseOptions(const std::vector<std::string>& args)
             }
             share.path = Utf8Path(path);
             options.vm.shares.push_back(std::move(share));
+        } else if (option == "--cable") {
+            const auto& value = next();
+            if (value == "on") options.vm.cableConnected = true;
+            else if (value == "off") options.vm.cableConnected = false;
+            else throw std::invalid_argument("--cable attend on ou off.");
+        } else if (option == "--vm-ini") {
+            options.vm.settingsFile = Utf8Path(next());
         } else if (option == "--mic") {
             const auto& value = next();
             if (value == "on") options.vm.microphone = true;
@@ -594,22 +604,29 @@ int RunSnapshotCommand(const Options& options)
 {
     try {
         if (options.vm.disk.empty()) throw std::invalid_argument("--snapshot demande --disk <image de base>.");
-        virtualiseur::whp::SnapshotStore store(options.vm.disk);
+        // The VM's UEFI variables go with its snapshots: --uefi-vars, or the
+        // VM's default (vars.fd next to the disk).
+        const auto vars = !options.vm.uefiVars.empty() ? options.vm.uefiVars : options.vm.disk.parent_path() / L"vars.fd";
+        virtualiseur::whp::SnapshotStore store(options.vm.disk, vars);
         const auto& action = options.snapshot[0];
         if (action == "take") {
             const auto id = store.Take(Widen(options.snapshot[1]), L"");
             std::printf("instantane %u pris\n", id);
         } else if (action == "restore") {
-            store.Restore(static_cast<std::uint32_t>(ParseNumber(options.snapshot[1], "--snapshot restore")));
-            std::printf("restaure\n");
+            const auto outcome = store.Restore(static_cast<std::uint32_t>(ParseNumber(options.snapshot[1], "--snapshot restore")));
+            using VarsRestore = virtualiseur::whp::SnapshotStore::VarsRestore;
+            std::printf("restaure%s\n", outcome == VarsRestore::Restored        ? " (variables UEFI comprises)"
+                                        : outcome == VarsRestore::NotInSnapshot ? " (instantane sans variables UEFI : vars.fd inchange)"
+                                                                                : "");
         } else if (action == "delete") {
             store.Remove(static_cast<std::uint32_t>(ParseNumber(options.snapshot[1], "--snapshot delete")));
             std::printf("supprime\n");
         }
         const auto current = store.CurrentParent();
         for (const auto& snapshot : store.Snapshots()) {
-            std::printf("%u parent=%u couche=%s date=%s nom=%s\n", snapshot.id, snapshot.parent,
-                        PathUtf8(snapshot.layer).c_str(), Narrow(snapshot.date).c_str(), Narrow(snapshot.name).c_str());
+            std::printf("%u parent=%u couche=%s date=%s nom=%s%s\n", snapshot.id, snapshot.parent,
+                        PathUtf8(snapshot.layer).c_str(), Narrow(snapshot.date).c_str(), Narrow(snapshot.name).c_str(),
+                        snapshot.vars.empty() ? "" : (" variables=" + Narrow(snapshot.vars)).c_str());
         }
         std::printf("actuel parent=%u couche=%s couches=%llu octets\n", current, PathUtf8(store.CurrentLayer().filename()).c_str(),
                     static_cast<unsigned long long>(store.LayerBytes()));

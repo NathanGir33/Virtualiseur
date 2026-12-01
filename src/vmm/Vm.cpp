@@ -15,6 +15,7 @@
 #include "devices/Virtio9p.h"
 #include "core/Thumbnail.h"
 #include "DiskSnapshots.h"
+#include "VmSettingsFile.h"
 #include "firmware/AcpiTables.h"
 #include "firmware/FwCfg.h"
 #include "firmware/Pflash.h"
@@ -192,7 +193,19 @@ Vm::Vm(const VmConfig& config, SerialOutput serialOutput)
                      static_cast<unsigned long long>(config_.diskSizeMiB));
         }
     }
-    if (!config_.iso.empty()) iso_ = std::make_unique<virtualiseur::whp::Iso9660Image>(config_.iso);
+    if (!config_.iso.empty()) {
+        std::error_code error;
+        if (std::filesystem::exists(config_.iso, error)) {
+            iso_ = std::make_unique<virtualiseur::whp::Iso9660Image>(config_.iso);
+        } else {
+            // Moved, deleted, on a drive that is not plugged in: the machine
+            // starts with an empty drive rather than not at all.
+            VMM_WARN("CD-ROM : image %s introuvable, lecteur vide. Insère une image depuis Périphériques → Lecteur optique.",
+                     PathUtf8(config_.iso).c_str());
+            config_.iso.clear();
+            SaveHotSettings();
+        }
+    }
 
     BuildDevices();
     LoadBootImage();
@@ -803,6 +816,26 @@ void Vm::ChangeCdrom(const std::filesystem::path& iso)
     }
     if (iso.empty()) VMM_INFO("CD-ROM : disque éjecté depuis l'hôte.");
     else VMM_INFO("CD-ROM : image %s insérée.", PathUtf8(iso).c_str());
+    SaveHotSettings();
+}
+
+void Vm::SaveHotSettings()
+{
+    if (config_.settingsFile.empty()) return;
+    // Values read under settingsMutex_: two changes in a row from two threads
+    // (window, control pipe) can never leave the older one in the file.
+    const std::lock_guard writing(settingsMutex_);
+    std::wstring iso;
+    bool cable = true;
+    {
+        const DeviceGuard guard(deviceLock_);
+        iso = config_.iso.wstring();
+        cable = config_.cableConnected;
+    }
+    if (!virtualiseur::whp::WriteVmSettings(config_.settingsFile, {{L"iso", iso}, {L"cable", cable ? L"on" : L"off"}})) {
+        VMM_WARN("Configuration : écriture de %s impossible (erreur %lu) ; le changement vaut pour cette session.",
+                 PathUtf8(config_.settingsFile).c_str(), GetLastError());
+    }
 }
 
 std::filesystem::path Vm::CdromImage() const
@@ -829,6 +862,7 @@ void Vm::SetCableConnected(bool connected)
         virtioNet_->ChangeLink(connected && network_ != nullptr);
     }
     VMM_INFO("Carte réseau : câble %s.", connected ? "branché" : "débranché");
+    SaveHotSettings();
 }
 
 bool Vm::CableConnected() const
@@ -876,8 +910,12 @@ std::uint32_t Vm::TakeLiveSnapshot(const std::wstring& name, std::string& state,
 
     // 3. New current layer (recorded first), then the switch under the
     //    disk's exclusive lock: flush, reopen read-only, new top.
-    virtualiseur::whp::SnapshotStore store(config_.disk);
-    const auto take = store.BeginLive(name, description, frozen ? L"frozen" : L"crash");
+    //    UEFI: the variables come from the flash itself (pending writes to
+    //    vars.fd flushed first), not from a file the firmware may be replacing.
+    virtualiseur::whp::SnapshotStore store(config_.disk, flash_ ? config_.uefiVars : std::filesystem::path{});
+    virtualiseur::whp::SnapshotStore::VarsCopier copyVars;
+    if (flash_) copyVars = [this](const std::filesystem::path& target) { return flash_->CopyStore(target); };
+    const auto take = store.BeginLive(name, description, frozen ? L"frozen" : L"crash", copyVars);
     try {
         disk_->PushLayer(take.layer);
     } catch (...) {

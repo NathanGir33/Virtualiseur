@@ -5,6 +5,7 @@
 
 #include "DiskLayer.h"
 #include "DiskSnapshots.h"
+#include "VmSettingsFile.h"
 #include "MachineArchive.h"
 #include "VirtualDisk.h"
 
@@ -130,6 +131,7 @@ std::optional<VmEntry> LoadEntry(const fs::path& directory)
         c.diskGiB = (std::max)(1u, IniNumber(file, L"disk_gib", 20));
         c.diskBus = IniRead(file, L"disk_bus", L"virtio") == L"ide" ? DiskBus::Ide : DiskBus::Virtio;
         c.iso = IniRead(file, L"iso");
+        c.cableConnected = IniFlag(file, L"cable", true);
         c.network = ParseNetworkMode(IniRead(file, L"network", L"nat"));
         c.mac = IniRead(file, L"mac");
         if (!ValidMac(c.mac)) c.mac = DerivedMac(directory.filename().wstring());
@@ -380,16 +382,9 @@ void SaveConfig(const VmEntry& entry)
     std::error_code error;
     fs::create_directories(entry.directory, error);
     const auto file = entry.directory / L"vm.ini";
-    if (!PathExists(file)) {
-        // A UTF-16 BOM makes the profile API store Unicode paths and names.
-        HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle != INVALID_HANDLE_VALUE) {
-            const wchar_t bom = 0xFEFF;
-            DWORD written = 0;
-            WriteFile(handle, &bom, sizeof(bom), &written, nullptr);
-            CloseHandle(handle);
-        }
-    }
+    // The running VM writes its ISO and cable here too: one writer at a time.
+    const virtualiseur::whp::VmSettingsLock lock(file);
+    virtualiseur::whp::PrepareVmSettingsFile(file); // UTF-16 BOM: Unicode paths and names.
     const auto& c = entry.config;
     const auto put = [&](const wchar_t* key, const std::wstring& value) {
         WritePrivateProfileStringW(L"vm", key, value.c_str(), file.c_str());
@@ -403,6 +398,7 @@ void SaveConfig(const VmEntry& entry)
     put(L"disk_bus", c.diskBus == DiskBus::Ide ? L"ide" : L"virtio");
     put(L"iso", c.iso.wstring());
     put(L"network", NetworkModeKey(c.network));
+    put(L"cable", c.cableConnected ? L"on" : L"off");
     put(L"mac", c.mac);
     put(L"bridge_adapter", c.bridgeAdapter);
     put(L"intnet", c.internalNetwork);
@@ -586,9 +582,16 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
             return false;
         }
     }
+    std::wstring warning;
     if (!c.iso.empty() && !PathExists(c.iso)) {
-        message = L"L'image ISO est introuvable : " + c.iso.wstring();
-        return false;
+        if (!PathExists(c.disk)) {
+            message = L"L'image ISO est introuvable (et le disque est vide) : " + c.iso.wstring();
+            return false;
+        }
+        // The machine starts with an empty drive; vm.ini says so too.
+        warning = L" Image ISO introuvable, lecteur vide : " + c.iso.wstring();
+        vm.config.iso.clear();
+        virtualiseur::whp::WriteVmSettings(vm.directory / L"vm.ini", {{L"iso", L""}});
     }
     if (c.iso.empty() && !PathExists(c.disk)) {
         message = L"Le disque est vide : choisis une image ISO d'installation pour le premier démarrage.";
@@ -618,6 +621,7 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
                     L" --gpu " + gpu +
                     L" --audio " + (c.audio ? L"on" : L"off") +
                     L" --mic " + (c.microphone ? L"on" : L"off") +
+                    L" --vm-ini " + QuoteArgument((vm.directory / L"vm.ini").wstring()) +
                     L" --net " + NetworkModeKey(c.network) +
                     L" --installer " + (c.graphicalInstaller ? L"gtk" : L"text") +
                     L" --guest-tools " + (c.guestTools ? L"on" : L"off") +
@@ -628,6 +632,7 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
         // Always the machine's own store, wherever its disk is.
         if (c.firmware == Firmware::Uefi) arguments += L" --uefi-vars " + QuoteArgument(VarsStorePath(vm).wstring());
         if (c.network != NetworkMode::None && ValidMac(c.mac)) arguments += L" --mac " + c.mac;
+        if (c.network != NetworkMode::None && !c.cableConnected) arguments += L" --cable off";
         if (c.network == NetworkMode::Bridged && !c.bridgeAdapter.empty()) {
             arguments += L" --bridge " + QuoteArgument(c.bridgeAdapter);
         }
@@ -663,7 +668,19 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
     if (vm.process != nullptr) CloseHandle(vm.process);
     vm.process = process.hProcess;
     vm.state = RunState::Starting;
-    message = L"« " + c.name + L" » démarre dans sa propre fenêtre.";
+    message = L"« " + c.name + L" » démarre dans sa propre fenêtre." + warning;
+    return true;
+}
+
+bool ReloadHotSettings(VmEntry& vm)
+{
+    const auto file = vm.directory / L"vm.ini";
+    if (!PathExists(file)) return false;
+    const fs::path iso = IniRead(file, L"iso");
+    const bool cable = IniFlag(file, L"cable", true);
+    if (iso == vm.config.iso && cable == vm.config.cableConnected) return false;
+    vm.config.iso = iso;
+    vm.config.cableConnected = cable;
     return true;
 }
 
@@ -799,13 +816,15 @@ bool CloneVm(const VmEntry& source, bool sourceStopped, const CloneRequest& requ
     const auto directory = library / name;
     try {
         const auto sourceFolder = source.config.disk.parent_path();
-        SnapshotStore store(source.config.disk);
+        SnapshotStore store(source.config.disk, VarsStorePath(source));
         fs::path state;          // What the clone starts from.
         std::wstring pinned;     // Linked clone: the source's frozen layer.
+        fs::path vars = VarsStorePath(source); // UEFI variables of that state.
         if (request.snapshot != 0) {
             const auto* snapshot = store.Find(request.snapshot);
             if (snapshot == nullptr) throw std::runtime_error("Instantané introuvable.");
             pinned = snapshot->layer;
+            if (!snapshot->vars.empty()) vars = sourceFolder / snapshot->vars;
         } else if (request.linked) {
             // A linked clone needs a frozen layer: snapshot the current state
             // first (frozen through the VM when it runs).
@@ -822,10 +841,11 @@ bool CloneVm(const VmEntry& source, bool sourceStopped, const CloneRequest& requ
                 }
                 id = static_cast<std::uint32_t>(std::strtoul(reply->c_str() + 3, nullptr, 10));
             }
-            store = SnapshotStore(source.config.disk);
+            store = SnapshotStore(source.config.disk, VarsStorePath(source));
             const auto* snapshot = store.Find(id);
             if (snapshot == nullptr) throw std::runtime_error("Instantané « Clone » introuvable.");
             pinned = snapshot->layer;
+            if (!snapshot->vars.empty()) vars = sourceFolder / snapshot->vars;
         } else {
             if (!sourceStopped) {
                 message = L"Éteins la machine source, ou clone un de ses instantanés : son état actuel change pendant qu'elle tourne.";
@@ -845,10 +865,9 @@ bool CloneVm(const VmEntry& source, bool sourceStopped, const CloneRequest& requ
         fs::create_directories(directory);
         try {
             // Its own copy of the variable store, never the source's (linked
-            // clones included): boot entries pointing at the cloned disk's ESP.
-            if (const auto sourceVars = VarsStorePath(source); PathExists(sourceVars)) {
-                CopyVarsStore(sourceVars, VarsStorePath(clone));
-            }
+            // clones included): boot entries pointing at the cloned disk's ESP,
+            // as they were in the cloned snapshot when it has them.
+            if (PathExists(vars)) CopyVarsStore(vars, VarsStorePath(clone));
             if (request.linked) {
                 // A layer whose parent is the source's frozen layer, by relative path.
                 clone.config.disk = directory / L"disk.layer";

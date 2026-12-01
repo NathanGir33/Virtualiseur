@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,12 @@ namespace virtualiseur::whp {
 //    remaining layer keeps exactly the same view of the disk, and only then
 //    updates the references: a crash in between loses nothing.
 //  - The VM must be stopped while snapshots are taken, restored or deleted.
+//
+// UEFI variables: given the VM's variable store (vars.fd), each snapshot
+// also keeps a copy of it (<stem>-snapshot<id>.vars.fd, next to the layers),
+// so that the boot entries come back with the disk they point to. Restoring
+// replaces vars.fd atomically (a staged copy, then MoveFileExW); a snapshot
+// taken before this existed has no copy and leaves vars.fd as it is.
 class SnapshotStore final {
 public:
     struct Snapshot {
@@ -34,10 +41,22 @@ public:
         // systems frozen by qemu-guest-agent) or "crash" (running without the
         // freeze: consistent as after a power cut).
         std::wstring state = L"off";
+        // Copy of the UEFI variable store taken with it (file name, same
+        // folder); empty: none (no vars.fd then, or an older snapshot).
+        std::wstring vars;
     };
 
+    // Writes the VM's variable store to `target` (a running VM: its firmware
+    // flash, pending writes flushed first); false on failure.
+    using VarsCopier = std::function<bool(const std::filesystem::path& target)>;
+
+    // What Restore did with the VM's vars.fd.
+    enum class VarsRestore { Restored, NotInSnapshot, NotUsed };
+
     // Loads the store of `baseDisk` (empty when no snapshot was ever taken).
-    explicit SnapshotStore(std::filesystem::path baseDisk);
+    // `uefiVars`: the VM's variable store, copied with each snapshot taken
+    // and put back on restore (empty: the disk only).
+    explicit SnapshotStore(std::filesystem::path baseDisk, std::filesystem::path uefiVars = {});
 
     // What the VM opens: the current layer, or the base image itself.
     static std::filesystem::path CurrentDisk(const std::filesystem::path& baseDisk);
@@ -60,7 +79,9 @@ public:
         std::filesystem::path layer; // The new current layer.
         std::wstring previous;       // The previous current layer (empty: base).
     };
-    LiveTake BeginLive(const std::wstring& name, const std::wstring& description, const std::wstring& state);
+    // `copyVars` writes the variable store (the VM's flash, not the file).
+    LiveTake BeginLive(const std::wstring& name, const std::wstring& description, const std::wstring& state,
+                       const VarsCopier& copyVars = {});
     void AbortLive(const LiveTake& take);
 
     // Linked clones: VMs whose disk is a layer over one of this store's
@@ -77,10 +98,14 @@ public:
     std::vector<LinkedClone> LinkedClones() const;
     void RegisterClone(const LinkedClone& clone);
     void UnregisterClone(const std::wstring& id);
-    void Restore(std::uint32_t id);
+    VarsRestore Restore(std::uint32_t id);
     void Remove(std::uint32_t id);
 
 private:
+    // Copy of the variable store for snapshot `id` (file name; empty when
+    // there is no store). Throws if it cannot be written.
+    std::wstring CopyVars(std::uint32_t id, const VarsCopier& copier) const;
+    void RemoveFile(const std::wstring& file) const;
     std::filesystem::path PathOf(const std::wstring& file) const { return directory_ / file; }
     std::filesystem::path MetadataPath() const;
     std::wstring NewLayerName();
@@ -98,6 +123,7 @@ private:
     void RequireStopped() const;
 
     std::filesystem::path base_;
+    std::filesystem::path vars_; // The VM's vars.fd (empty: not handled).
     std::filesystem::path directory_;
     std::wstring baseName_;
     std::wstring current_; // Empty: the base image.

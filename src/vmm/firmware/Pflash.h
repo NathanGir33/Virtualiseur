@@ -65,6 +65,11 @@ public:
     // ACPI reset register, power off) and by the destructor.
     bool Flush();
 
+    // Live snapshot: writes pending changes to vars.fd (synchronously, as
+    // Flush), then the same content to `target` (".tmp", flushed, then
+    // MoveFileExW). True on success.
+    bool CopyStore(const std::filesystem::path& target);
+
 private:
     enum class Mode : std::uint8_t { Array, Status, Query, Identify };
     enum class Pending : std::uint8_t { None, Program, Erase };
@@ -75,6 +80,7 @@ private:
     void Modified();
     void FlushWorker();
     bool WriteStore(const std::vector<std::uint8_t>& data);
+    static bool WriteAtomically(const std::filesystem::path& path, const std::vector<std::uint8_t>& data);
 
     virtualiseur::whp::Partition& partition_;
     std::filesystem::path varsPath_;

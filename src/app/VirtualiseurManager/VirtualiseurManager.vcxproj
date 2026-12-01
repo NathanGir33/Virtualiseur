@@ -53,15 +53,18 @@
     <ClCompile Include="VirtualiseurManager.cpp" />
     <ClCompile Include="VmLibrary.cpp" />
     <ClCompile Include="Ui.cpp" />
+    <ClCompile Include="UpdateCheck.cpp" />
     <ClCompile Include="Dialogs.cpp" />
     <ClCompile Include="..\..\backend\whp\DiskLayer.cpp" />
     <ClCompile Include="..\..\backend\whp\DiskSnapshots.cpp" />
+    <ClCompile Include="..\..\backend\whp\VmSettingsFile.cpp" />
     <ClCompile Include="..\..\backend\whp\VirtualDisk.cpp" />
     <ClCompile Include="..\..\backend\whp\MachineArchive.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="VmLibrary.h" />
     <ClInclude Include="Ui.h" />
+    <ClInclude Include="UpdateCheck.h" />
     <ClInclude Include="Dialogs.h" />
   </ItemGroup>
   <ItemGroup>

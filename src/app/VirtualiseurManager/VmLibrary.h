@@ -59,9 +59,10 @@ struct VmConfig {
     fs::path disk;
     unsigned diskGiB = 20;
     DiskBus diskBus = DiskBus::Virtio;
-    fs::path iso;
+    fs::path iso;             // Also written by the running VM when the disc changes.
     NetworkMode network = NetworkMode::Nat;
-    std::wstring mac;                // "52:54:00:xx:xx:xx", unique per machine.
+    bool cableConnected = true;      // Network cable plugged in (unplugged from the VM's window: kept).
+    std::wstring mac;               // "52:54:00:xx:xx:xx", unique per machine.
     std::wstring bridgeAdapter;      // Host adapter friendly name (bridged mode).
     std::wstring internalNetwork = L"intnet";
     std::vector<PortForward> forwards;
@@ -214,6 +215,9 @@ fs::path GuestToolsImage();
 
 // Starts the VM process; on failure returns false with a message.
 bool LaunchVm(VmEntry& vm, std::wstring& message);
+// Re-reads what the running VM writes to vm.ini (ISO in the drive, network
+// cable); true if it changed.
+bool ReloadHotSettings(VmEntry& vm);
 
 // "2 048 Mio", "6,1 Gio".
 std::wstring FormatNumber(std::uint64_t value);

@@ -63,10 +63,71 @@ std::uint64_t AllocatedBytes(const std::filesystem::path& path)
     return (static_cast<std::uint64_t>(high) << 32) | low;
 }
 
+[[noreturn]] void ThrowWindows(const char* what)
+{
+    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), what);
+}
+
+// A UEFI variable store: a few hundred KiB (16 MiB at most).
+std::vector<std::uint8_t> ReadVarsFile(const std::filesystem::path& path)
+{
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) ThrowWindows("Lecture des variables UEFI");
+    std::vector<std::uint8_t> data;
+    LARGE_INTEGER size{};
+    DWORD read = 0;
+    const bool sized = GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= (16 << 20);
+    if (sized) data.resize(static_cast<std::size_t>(size.QuadPart));
+    const bool ok = sized && ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr) && read == data.size();
+    CloseHandle(file);
+    if (!ok) throw std::runtime_error("Variables UEFI illisibles : " + path.string());
+    return data;
+}
+
+// `data` on disk under `staging`, flushed: then a rename puts it in place.
+void WriteStaged(const std::filesystem::path& staging, const std::vector<std::uint8_t>& data)
+{
+    const HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) ThrowWindows("Écriture des variables UEFI");
+    DWORD written = 0;
+    const bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size() &&
+                    FlushFileBuffers(file);
+    const DWORD error = GetLastError();
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(staging.c_str());
+        SetLastError(error);
+        ThrowWindows("Écriture des variables UEFI");
+    }
+}
+
+void ReplaceWithStaged(const std::filesystem::path& staging, const std::filesystem::path& target)
+{
+    if (!MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD error = GetLastError();
+        DeleteFileW(staging.c_str());
+        SetLastError(error);
+        ThrowWindows("MoveFileExW(variables UEFI)");
+    }
+}
+
+// A running VM holds "<vars>.lock" open, unshared, for its whole life.
+bool VarsInUse(const std::filesystem::path& vars)
+{
+    auto lock = vars;
+    lock += L".lock";
+    const HANDLE file = CreateFileW(lock.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        CloseHandle(file);
+        return false;
+    }
+    return GetLastError() == ERROR_SHARING_VIOLATION;
+}
+
 } // namespace
 
-SnapshotStore::SnapshotStore(std::filesystem::path baseDisk)
-    : base_(std::move(baseDisk)), directory_(base_.parent_path()), baseName_(base_.filename().wstring())
+SnapshotStore::SnapshotStore(std::filesystem::path baseDisk, std::filesystem::path uefiVars)
+    : base_(std::move(baseDisk)), vars_(std::move(uefiVars)), directory_(base_.parent_path()), baseName_(base_.filename().wstring())
 {
     Load();
     ComputeParents();
@@ -139,6 +200,7 @@ void SnapshotStore::Load()
             else if (key == "date") section->date = value;
             else if (key == "layer") section->layer = value;
             else if (key == "state") section->state = value;
+            else if (key == "vars") section->vars = value;
         } else if (clone != nullptr) {
             if (key == "name") clone->name = value;
             else if (key == "disk") clone->disk = value;
@@ -149,6 +211,11 @@ void SnapshotStore::Load()
     std::erase_if(snapshots_, [this](const Snapshot& snapshot) {
         return snapshot.layer.empty() || !std::filesystem::exists(PathOf(snapshot.layer));
     });
+    // A variable copy deleted by hand: the snapshot restores the disk only.
+    for (auto& snapshot : snapshots_) {
+        std::error_code error;
+        if (!snapshot.vars.empty() && !std::filesystem::exists(PathOf(snapshot.vars), error)) snapshot.vars.clear();
+    }
     if (!current_.empty() && !std::filesystem::exists(PathOf(current_))) {
         throw std::runtime_error("Couche active du disque introuvable : " + PathOf(current_).string());
     }
@@ -167,6 +234,7 @@ void SnapshotStore::Save() const
              << "date=" << ToUtf8(snapshot.date) << "\n"
              << "layer=" << ToUtf8(snapshot.layer) << "\n"
              << "state=" << ToUtf8(snapshot.state) << "\n";
+        if (!snapshot.vars.empty()) text << "vars=" << ToUtf8(snapshot.vars) << "\n";
     }
     for (const auto& clone : LinkedClones()) { // Registrations of clones deleted by hand are dropped.
         text << "\n[clone." << ToUtf8(clone.id) << "]\n"
@@ -266,7 +334,35 @@ std::uint64_t SnapshotStore::LayerBytes() const
     for (const auto& layer : LiveLayers()) {
         if (_wcsicmp(layer.c_str(), baseName_.c_str()) != 0) total += AllocatedBytes(PathOf(layer));
     }
+    for (const auto& snapshot : snapshots_) {
+        if (!snapshot.vars.empty()) total += AllocatedBytes(PathOf(snapshot.vars));
+    }
     return total;
+}
+
+std::wstring SnapshotStore::CopyVars(std::uint32_t id, const VarsCopier& copier) const
+{
+    if (vars_.empty()) return {};
+    const auto name = base_.stem().wstring() + L"-snapshot" + std::to_wstring(id) + L".vars.fd";
+    const auto target = PathOf(name);
+    if (copier) {
+        if (!copier(target)) throw std::runtime_error("Copie des variables UEFI impossible : instantané annulé.");
+        return name;
+    }
+    std::error_code error;
+    if (!std::filesystem::exists(vars_, error)) return {}; // Never started in UEFI.
+    auto staging = target;
+    staging += L".tmp";
+    WriteStaged(staging, ReadVarsFile(vars_));
+    ReplaceWithStaged(staging, target);
+    return name;
+}
+
+void SnapshotStore::RemoveFile(const std::wstring& file) const
+{
+    if (file.empty()) return;
+    std::error_code ignored;
+    std::filesystem::remove(PathOf(file), ignored);
 }
 
 void SnapshotStore::RequireStopped() const
@@ -299,12 +395,19 @@ std::uint32_t SnapshotStore::Take(const std::wstring& name, const std::wstring& 
     snapshot.description = description;
     snapshot.date = Now();
     snapshot.layer = top;
+    try {
+        snapshot.vars = CopyVars(snapshot.id, {}); // VM stopped: vars.fd was flushed when it stopped.
+    } catch (...) {
+        std::filesystem::remove(PathOf(layer));
+        throw;
+    }
     snapshots_.push_back(snapshot);
     current_ = layer;
     try {
         Save();
     } catch (...) {
         std::filesystem::remove(PathOf(layer));
+        RemoveFile(snapshot.vars);
         throw;
     }
     ComputeParents();
@@ -312,7 +415,7 @@ std::uint32_t SnapshotStore::Take(const std::wstring& name, const std::wstring& 
 }
 
 SnapshotStore::LiveTake SnapshotStore::BeginLive(const std::wstring& name, const std::wstring& description,
-                                                 const std::wstring& state)
+                                                 const std::wstring& state, const VarsCopier& copyVars)
 {
     // No RequireStopped: the caller is the VM that has the disk open.
     const auto top = current_.empty() ? baseName_ : current_;
@@ -330,6 +433,12 @@ SnapshotStore::LiveTake SnapshotStore::BeginLive(const std::wstring& name, const
     snapshot.date = Now();
     snapshot.layer = top;
     snapshot.state = state;
+    try {
+        snapshot.vars = CopyVars(snapshot.id, copyVars);
+    } catch (...) {
+        std::filesystem::remove(take.layer);
+        throw;
+    }
     snapshots_.push_back(snapshot);
     current_ = layer;
     // Recorded before the switch: if the VM stopped right after, the new
@@ -340,6 +449,7 @@ SnapshotStore::LiveTake SnapshotStore::BeginLive(const std::wstring& name, const
         snapshots_.pop_back();
         current_ = take.previous;
         std::filesystem::remove(take.layer);
+        RemoveFile(snapshot.vars);
         throw;
     }
     take.id = snapshot.id;
@@ -349,9 +459,12 @@ SnapshotStore::LiveTake SnapshotStore::BeginLive(const std::wstring& name, const
 
 void SnapshotStore::AbortLive(const LiveTake& take)
 {
+    std::wstring vars;
+    if (const auto* snapshot = Find(take.id)) vars = snapshot->vars;
     std::erase_if(snapshots_, [&](const Snapshot& snapshot) { return snapshot.id == take.id; });
     current_ = take.previous;
     Save();
+    RemoveFile(vars);
     std::error_code ignored;
     std::filesystem::remove(take.layer, ignored);
     ComputeParents();
@@ -384,15 +497,40 @@ void SnapshotStore::UnregisterClone(const std::wstring& id)
     if (clones_.size() != before) Save();
 }
 
-void SnapshotStore::Restore(std::uint32_t id)
+SnapshotStore::VarsRestore SnapshotStore::Restore(std::uint32_t id)
 {
     RequireStopped();
     const auto* snapshot = Find(id);
     if (snapshot == nullptr) throw std::invalid_argument("Instantané inconnu.");
+
+    // The variables are staged first (written and flushed next to vars.fd),
+    // so that once the disk is restored only a rename is left to do.
+    auto outcome = VarsRestore::NotUsed;
+    std::filesystem::path staging;
+    if (!vars_.empty()) {
+        if (snapshot->vars.empty()) {
+            outcome = VarsRestore::NotInSnapshot; // Older snapshot: vars.fd stays as it is.
+        } else {
+            if (VarsInUse(vars_)) throw std::runtime_error("La machine utilise ses variables UEFI : éteins-la d'abord.");
+            staging = vars_;
+            staging += L".restore.tmp";
+            WriteStaged(staging, ReadVarsFile(PathOf(snapshot->vars)));
+            outcome = VarsRestore::Restored;
+        }
+    }
+
     // Always a new current layer over the snapshot: frozen layers stay untouched.
+    const auto discardStaging = [&] {
+        if (!staging.empty()) DeleteFileW(staging.c_str());
+    };
     const auto size = LayerFile::SizeOf(PathOf(snapshot->layer));
     const auto layer = NewLayerName();
-    LayerFile::Create(PathOf(layer), snapshot->layer, size);
+    try {
+        LayerFile::Create(PathOf(layer), snapshot->layer, size);
+    } catch (...) {
+        discardStaging();
+        throw;
+    }
     const auto previous = current_;
     current_ = layer;
     try {
@@ -400,7 +538,16 @@ void SnapshotStore::Restore(std::uint32_t id)
     } catch (...) {
         current_ = previous;
         std::filesystem::remove(PathOf(layer));
+        discardStaging();
         throw;
+    }
+    if (!staging.empty()) {
+        try {
+            ReplaceWithStaged(staging, vars_);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("Disque restauré, mais les variables UEFI n'ont pas pu être remplacées (") +
+                                     error.what() + ") : relance la restauration.");
+        }
     }
     // The previous current layer held the changes made since its snapshot.
     if (!previous.empty()) {
@@ -411,6 +558,7 @@ void SnapshotStore::Restore(std::uint32_t id)
             std::filesystem::remove(PathOf(previous), ignored);
         }
     }
+    return outcome;
 }
 
 void SnapshotStore::Remove(std::uint32_t id)
@@ -419,6 +567,7 @@ void SnapshotStore::Remove(std::uint32_t id)
     const auto found = std::find_if(snapshots_.begin(), snapshots_.end(), [id](const Snapshot& snapshot) { return snapshot.id == id; });
     if (found == snapshots_.end()) throw std::invalid_argument("Instantané inconnu.");
     const auto layer = found->layer;
+    const auto varsCopy = found->vars; // Deleted once the snapshot is gone from the metadata.
     const bool isBase = _wcsicmp(layer.c_str(), baseName_.c_str()) == 0;
     // A linked clone reads this layer, or a layer built on it: deleting the
     // snapshot would change or remove it.
@@ -516,6 +665,7 @@ void SnapshotStore::Remove(std::uint32_t id)
         std::error_code ignored;
         std::filesystem::remove(PathOf(layer), ignored);
     }
+    RemoveFile(varsCopy);
 }
 
 } // namespace virtualiseur::whp

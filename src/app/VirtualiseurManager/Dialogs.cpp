@@ -2236,8 +2236,16 @@ private:
             const auto restored = snapshot->id;
             const auto label = snapshot->name;
             Apply([&](virtualiseur::whp::SnapshotStore& store) {
-                store.Restore(restored);
-                SetMessage(L"Disque ramené à « " + label + L" ».", false);
+                using VarsRestore = virtualiseur::whp::SnapshotStore::VarsRestore;
+                const auto outcome = store.Restore(restored);
+                if (outcome == VarsRestore::Restored) {
+                    SetMessage(L"Disque et variables UEFI ramenés à « " + label + L" ».", false);
+                } else if (outcome == VarsRestore::NotInSnapshot && vm_.config.firmware == Firmware::Uefi) {
+                    SetMessage(L"Disque ramené à « " + label + L" ». Cet instantané, plus ancien, ne contient pas les variables "
+                               L"UEFI : les entrées de démarrage actuelles sont gardées.", false);
+                } else {
+                    SetMessage(L"Disque ramené à « " + label + L" ».", false);
+                }
                 return 0u;
             });
         }
@@ -2346,7 +2354,8 @@ private:
             return;
         }
         try {
-            virtualiseur::whp::SnapshotStore store(vm_.config.disk);
+            // The machine's UEFI variables are taken and restored with the disk.
+            virtualiseur::whp::SnapshotStore store(vm_.config.disk, VarsStorePath(vm_));
             SetCursor(LoadCursorW(nullptr, IDC_WAIT));
             const auto select = action(store);
             changed_ = true;
