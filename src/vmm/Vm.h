@@ -33,6 +33,7 @@
 namespace vmm {
 
 class BochsDisplay;
+class Hpet;
 class Vram;
 class IoApic;
 class Pic8259Pair;
@@ -108,6 +109,7 @@ struct VmConfig {
     bool microphone = false;       // Host microphone recorded by the guest (otherwise: silence).
     std::vector<SharedFolder> shares; // Up to kMaxShares, one virtio-9p card each.
     bool hyperv = true;            // Hyper-V enlightenments (reference TSC page, synthetic timers).
+    bool hpet = false;             // HPET at 0xFED00000 (each counter read is an MMIO exit).
     bool gpuShare = true;          // virgl screen shown from a shared Direct3D texture (no readback).
     Firmware firmware = Firmware::LinuxDirect;
     std::filesystem::path uefiCode; // OVMF_CODE (default: firmware\OVMF_CODE_4M.fd next to the VMM).
@@ -299,6 +301,7 @@ private:
     std::unique_ptr<IoApic> ioApic_;
     std::unique_ptr<Pic8259Pair> pic_;
     std::unique_ptr<Pit8254> pit_;
+    std::unique_ptr<Hpet> hpet_;
     std::unique_ptr<CmosRtc> rtc_;
     std::unique_ptr<Uart16550> uart_;
     std::unique_ptr<Ps2Controller> ps2_;

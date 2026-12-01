@@ -5,6 +5,7 @@
 #include "core/Vram.h"
 #include "devices/AcpiPm.h"
 #include "devices/BochsDisplay.h"
+#include "devices/Hpet.h"
 #include "devices/IdeController.h"
 #include "devices/IoApic.h"
 #include "devices/LegacyDevices.h"
@@ -255,6 +256,11 @@ void Vm::BuildDevices()
     pit_ = std::make_unique<Pit8254>(deviceLock_, *sink);
     ioBus_.Register(0x40, 4, pit_.get());
     ioBus_.Register(0x61, 1, pit_.get());
+    if (config_.hpet) {
+        hpet_ = std::make_unique<Hpet>(*sink);
+        mmioBus_.Register(kHpetBase, Hpet::kSize, hpet_.get(), &hpet_->Lock());
+        VMM_INFO("HPET : compteur à 100 MHz, 3 comparateurs, en 0x%llx.", static_cast<unsigned long long>(kHpetBase));
+    }
 
     rtc_ = std::make_unique<CmosRtc>(config_.memoryMiB * 1024 * 1024, config_.rtcLocalTime);
     ioBus_.Register(0x70, 2, rtc_.get());
@@ -474,6 +480,17 @@ void Vm::BuildDevices()
     AcpiConfig acpi;
     acpi.cpuCount = config_.cpus;
     acpi.pciMmioStart = static_cast<std::uint32_t>(memory_->LowRamEnd());
+    if (config_.firmware == Firmware::Uefi) {
+        // Exactly the 32-bit aperture OVMF assigns BARs from on a PIIX
+        // machine (PlatformMemMapInitialization): from the end of low RAM,
+        // 2 GiB at least, up to 0xFC000000 (excluded). Nothing outside it
+        // for Windows to rebalance into: RAM below, firmware and APICs above.
+        acpi.pciMmioStart = (std::max)(acpi.pciMmioStart, 0x80000000u);
+        acpi.pciMmioEnd = 0xFBFFFFFF;
+    }
+    acpi.hpet = hpet_ != nullptr;
+    acpi.bochsPorts = bochs_ != nullptr;
+    acpi.debugPort = config_.firmware == Firmware::Uefi && config_.uefiDebug;
     acpi.pciRoutes = {{kVirtioNetSlot, static_cast<std::uint8_t>(kVirtioNetGsi)},
                       {kVirtioBlkSlot, static_cast<std::uint8_t>(kVirtioBlkGsi)},
                       {kVirtioGpuSlot, static_cast<std::uint8_t>(kVirtioGpuGsi)},
@@ -552,9 +569,6 @@ void Vm::SetupFirmware(const AcpiConfig& acpi)
     for (const auto& path : bootOrder) orderText += (orderText.empty() ? "" : ", ") + path;
     VMM_INFO("Firmware UEFI : ordre de démarrage %s.", orderText.c_str());
     ConfigureFwCfg(*fwCfg_, *memory_, config_.cpus, uuid, BuildAcpiTableSet(acpi), bootOrder);
-    // No 64-bit PCI window: OVMF places 64-bit BARs (virtio-vga's BAR 4)
-    // below 4 GiB, inside the window the ACPI tables give Linux.
-    fwCfg_->AddFile("opt/ovmf/X-PciMmio64Mb", {'0'});
     ioBus_.Register(FwCfg::kSelectorPort, 2, fwCfg_.get());
     ioBus_.Register(FwCfg::kDmaPort, 8, fwCfg_.get());
     if (config_.uefiDebug) {

@@ -68,6 +68,7 @@ void PrintUsage()
         "  --snapshot list|take <nom>|restore <n>|delete <n>\n"
         "                            Instantanés du disque (--disk), machine éteinte ; ne démarre pas la VM\n"
         "  --hyperv on|off           Enlightenments Hyper-V : horloge TSC de référence, timers synthétiques (défaut on)\n"
+        "  --hpet on|off             HPET en 0xFED00000 (table ACPI et périphérique ; défaut off)\n"
         "  --gpu-share on|off        3D virgl : écran affiché depuis une texture Direct3D partagée, sans relecture (défaut on)\n"
         "  --preseed <fichier>       Installation Debian automatique (fichier preseed)\n"
         "  --guest-tools on|off      Installer Debian : ajoute spice-vdagent (presse-papiers, fichiers)\n"
@@ -260,6 +261,11 @@ Options ParseOptions(const std::vector<std::string>& args)
             if (value == "on") options.vm.gpuShare = true;
             else if (value == "off") options.vm.gpuShare = false;
             else throw std::invalid_argument("--gpu-share attend on ou off.");
+        } else if (option == "--hpet") {
+            const auto& value = next();
+            if (value == "on") options.vm.hpet = true;
+            else if (value == "off") options.vm.hpet = false;
+            else throw std::invalid_argument("--hpet attend on ou off.");
         } else if (option == "--hyperv") {
             const auto& value = next();
             if (value == "on") options.vm.hyperv = true;

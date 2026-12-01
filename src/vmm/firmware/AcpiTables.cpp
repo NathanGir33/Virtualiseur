@@ -129,6 +129,34 @@ Bytes EisaId(const char* id)
             static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24)};
 }
 
+Bytes String(std::string_view text)
+{
+    Bytes result{0x0D};
+    result.insert(result.end(), text.begin(), text.end());
+    result.push_back(0);
+    return result;
+}
+
+// Small resource descriptors (ResourceTemplate content).
+void IoPort(Bytes& out, std::uint16_t base, std::uint8_t length)
+{
+    out.insert(out.end(), {0x47, 0x01, static_cast<std::uint8_t>(base), static_cast<std::uint8_t>(base >> 8),
+                           static_cast<std::uint8_t>(base), static_cast<std::uint8_t>(base >> 8), 0x01, length});
+}
+
+void IrqNoFlags(Bytes& out, std::uint8_t irq)
+{
+    const std::uint16_t mask = static_cast<std::uint16_t>(1u << irq);
+    out.insert(out.end(), {0x22, static_cast<std::uint8_t>(mask), static_cast<std::uint8_t>(mask >> 8)});
+}
+
+void Memory32Fixed(Bytes& out, bool writable, std::uint32_t base, std::uint32_t length)
+{
+    out.insert(out.end(), {0x86, 0x09, 0x00, static_cast<std::uint8_t>(writable ? 1 : 0)});
+    for (int byte = 0; byte < 4; ++byte) out.push_back(static_cast<std::uint8_t>(base >> (byte * 8)));
+    for (int byte = 0; byte < 4; ++byte) out.push_back(static_cast<std::uint8_t>(length >> (byte * 8)));
+}
+
 Bytes Buffer(const Bytes& data)
 {
     Bytes content = Integer(data.size());
@@ -182,7 +210,7 @@ Bytes PciRootResources(const AcpiConfig& config)
     WordRange(resources, 1, 0x03, 0x0000, 0x0CF7);       // I/O below the config ports.
     WordRange(resources, 1, 0x03, 0x0D00, 0xFFFF);       // I/O above them.
     DWordMemory(resources, true, 0x000A0000, 0x000BFFFF); // Legacy VGA window.
-    DWordMemory(resources, false, config.pciMmioStart, 0xFEBFFFFF);
+    DWordMemory(resources, false, config.pciMmioStart, config.pciMmioEnd);
     resources.insert(resources.end(), {0x79, 0x00});     // End tag.
     return resources;
 }
@@ -204,16 +232,82 @@ Bytes BuildDsdt(const AcpiConfig& config)
                                       Integer(pin), Integer(0), Integer(route.gsi)}));
         }
     }
+    const auto crs = [](Bytes resources) {
+        resources.insert(resources.end(), {0x79, 0x00}); // End tag.
+        return Name("_CRS", Buffer(resources));
+    };
+    const auto isaDevice = [&crs](std::string_view name, const char* hid, std::uint64_t uid, const Bytes& resources) {
+        Bytes device;
+        Append(device, Name("_HID", EisaId(hid)));
+        if (uid != 0) Append(device, Name("_UID", Integer(uid)));
+        Append(device, crs(resources));
+        return Device(name, device);
+    };
+
+    // ISA devices behind the PIIX3 PCI-to-ISA bridge (00:01.0), declared
+    // the way QEMU does, so that Windows binds its inbox drivers to them.
+    Bytes isa;
+    Append(isa, Name("_ADR", Integer(0x00010000)));
+    {
+        Bytes keyboard;
+        IoPort(keyboard, 0x60, 1);
+        IoPort(keyboard, 0x64, 1);
+        IrqNoFlags(keyboard, 1);
+        Append(isa, isaDevice("KBD_", "PNP0303", 0, keyboard));
+        Bytes mouse;
+        IrqNoFlags(mouse, 12);
+        Append(isa, isaDevice("MOU_", "PNP0F13", 0, mouse));
+        Bytes rtc;
+        IoPort(rtc, 0x70, 2);
+        IrqNoFlags(rtc, 8);
+        Append(isa, isaDevice("RTC_", "PNP0B00", 0, rtc));
+        Bytes com1;
+        IoPort(com1, 0x3F8, 8);
+        IrqNoFlags(com1, 4);
+        Append(isa, isaDevice("COM1", "PNP0501", 1, com1));
+        // Ports the VMM decodes inside the I/O window: never given to a BAR.
+        Bytes system;
+        IoPort(system, 0x80, 1);                  // POST code.
+        IoPort(system, 0xE9, 1);                  // Debug console.
+        IoPort(system, 0x510, 12);                // fw_cfg (selector, data, DMA).
+        IoPort(system, AcpiPm::kBase, 12);        // PM1 event, control, timer.
+        if (config.bochsPorts) IoPort(system, 0x1CE, 3); // Bochs display (virtio-vga).
+        if (config.debugPort) IoPort(system, 0x402, 1);  // OVMF debug log.
+        Append(isa, isaDevice("SYSR", "PNP0C02", 1, system));
+    }
+
     Bytes pci;
-    Append(pci, Name("_HID", EisaId("PNP0A03")));
+    Append(pci, Name("_HID", EisaId("PNP0A03"))); // A root bridge: _HID, never also _ADR (iasl).
     Append(pci, Name("_UID", Integer(0)));
     Append(pci, Name("_BBN", Integer(0)));
     Append(pci, Name("_CRS", Buffer(PciRootResources(config))));
     Append(pci, Name("_PRT", Package(routes)));
+    Append(pci, Device("ISA_", isa));
+
+    Bytes sb;
+    // One processor device per local APIC of the MADT, same UID.
+    for (std::uint32_t cpu = 0; cpu < config.cpuCount; ++cpu) {
+        constexpr char kHex[] = "0123456789ABCDEF";
+        const char name[4] = {'C', kHex[(cpu >> 8) & 0xF], kHex[(cpu >> 4) & 0xF], kHex[cpu & 0xF]};
+        Bytes processor;
+        Append(processor, Name("_HID", String("ACPI0007")));
+        Append(processor, Name("_UID", Integer(cpu)));
+        Append(sb, Device(std::string_view(name, 4), processor));
+    }
+    Append(sb, Device("PCI0", pci));
+    if (config.hpet) {
+        Bytes hpet;
+        Append(hpet, Name("_HID", EisaId("PNP0103")));
+        Append(hpet, Name("_UID", Integer(0)));
+        Bytes registers;
+        Memory32Fixed(registers, false, static_cast<std::uint32_t>(kHpetBase), 0x400);
+        Append(hpet, crs(registers));
+        Append(sb, Device("HPET", hpet));
+    }
 
     Bytes rootSb{0x5C};
     Append(rootSb, NameSeg("_SB_"));
-    Append(body, Scope(rootSb, Device("PCI0", pci)));
+    Append(body, Scope(rootSb, sb));
 
     auto table = TableHeader("DSDT", 36 + body.size(), 2);
     std::memcpy(&table[36], body.data(), body.size());
@@ -222,8 +316,10 @@ Bytes BuildDsdt(const AcpiConfig& config)
 
 Bytes BuildFadt()
 {
-    auto table = TableHeader("FACP", 244, 3);
-    Put8(table, 45, 0); // Unspecified PM profile.
+    // Revision 5 (ACPI 5.0, 268 bytes): every X_ field holds the same block
+    // as its 32-bit field, as Windows checks.
+    auto table = TableHeader("FACP", 268, 5);
+    Put8(table, 45, 1); // Preferred PM profile: desktop.
     Put16(table, 46, static_cast<std::uint16_t>(AcpiPm::kSciGsi));
     Put32(table, 48, 0); // No SMI command port: ACPI is permanently enabled.
     Put32(table, 56, AcpiPm::kPm1EventBlock);
@@ -236,15 +332,40 @@ Bytes BuildFadt()
     Put16(table, 98, 1001); // C3 unsupported.
     Put8(table, 108, 0x32); // CMOS century register.
     Put16(table, 109, 0x0003); // IAPC_BOOT_ARCH: legacy devices + 8042.
-    // Flags: WBINVD, PROC_C1, SLP_BUTTON (none), TMR_VAL_EXT, RESET_REG_SUP.
-    Put32(table, 112, (1u << 0) | (1u << 2) | (1u << 5) | (1u << 8) | (1u << 10));
+    // Flags: WBINVD, PROC_C1, SLP_BUTTON (none), FIX_RTC (no RTC wake status
+    // in PM1), TMR_VAL_EXT, RESET_REG_SUP.
+    Put32(table, 112, (1u << 0) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 10));
+    // Generic address structure: system I/O space.
+    const auto io = [&table](std::size_t offset, std::uint8_t bits, std::uint8_t access, std::uint64_t address) {
+        Put8(table, offset, 1);
+        Put8(table, offset + 1, bits);
+        Put8(table, offset + 2, 0);
+        Put8(table, offset + 3, access);
+        Put64(table, offset + 4, address);
+    };
     // RESET_REG: system I/O port 0xCF9, write 0x06.
-    Put8(table, 116, 1);
-    Put8(table, 117, 8);
-    Put8(table, 118, 0);
-    Put8(table, 119, 1);
-    Put64(table, 120, 0xCF9);
+    io(116, 8, 1, 0xCF9);
     Put8(table, 128, 0x06);
+    Put8(table, 131, 0); // FADT minor version (5.0).
+    // X_FIRMWARE_CTRL stays 0: FIRMWARE_CTRL holds the FACS (only one may be set).
+    io(148, 32, 0, AcpiPm::kPm1EventBlock);   // X_PM1a_EVT_BLK
+    io(172, 16, 0, AcpiPm::kPm1ControlBlock); // X_PM1a_CNT_BLK
+    io(208, 32, 0, AcpiPm::kPmTimerBlock);    // X_PM_TMR_BLK
+    return table;
+}
+
+Bytes BuildHpet()
+{
+    auto table = TableHeader("HPET", 56, 1);
+    // Event Timer Block ID: the low half of the HPET capabilities register
+    // (vendor 8086, 64-bit counter, 3 comparators, revision 1).
+    Put32(table, 36, 0x80860000u | (1u << 13) | (2u << 8) | 0x01);
+    Put8(table, 40, 0);        // Base address: system memory,
+    Put8(table, 41, 64);       // 64 bits wide.
+    Put64(table, 44, kHpetBase);
+    Put8(table, 52, 0);        // HPET number.
+    Put16(table, 53, 0x0080);  // Minimum periodic tick (counter ticks).
+    Put8(table, 55, 0);        // No page protection.
     return table;
 }
 
@@ -268,7 +389,7 @@ Bytes BuildMadt(const AcpiConfig& config)
     };
     static constexpr std::array<Override, 4> kOverrides{{
         {0, 2, 0x0000},   // PIT on I/O APIC input 2.
-        {9, 9, 0x000D},   // ACPI SCI: active high, level triggered.
+        {9, 9, 0x000F},   // ACPI SCI: active low, level triggered (as ACPI specifies it).
         {14, 14, 0x0005}, // IDE primary channel: active high, edge (legacy mode).
         {15, 15, 0x0005}, // IDE secondary channel (the ATAPI CD-ROM).
     }};
@@ -378,7 +499,10 @@ AcpiTableSet BuildAcpiTableSet(const AcpiConfig& config)
     const auto dsdt = add(BuildDsdt(config));
     const auto fadt = add(BuildFadt());
     const auto madt = add(BuildMadt(config));
-    const auto rsdt = add(TableHeader("RSDT", 36 + 8, 1));
+    std::vector<std::uint32_t> listed{fadt, madt};
+    if (config.hpet) listed.push_back(add(BuildHpet()));
+    const auto rsdt = add(TableHeader("RSDT", 36 + 4 * listed.size(), 1));
+    const auto xsdt = add(TableHeader("XSDT", 36 + 8 * listed.size(), 1));
 
     const auto point = [&set](bool inRsdp, std::uint32_t offset, std::uint8_t size, std::uint32_t target) {
         // The field starts out holding the target's offset in the tables blob.
@@ -388,14 +512,19 @@ AcpiTableSet BuildAcpiTableSet(const AcpiConfig& config)
     point(false, fadt + 36, 4, facs);  // FIRMWARE_CTRL
     point(false, fadt + 40, 4, dsdt);  // DSDT
     point(false, fadt + 140, 8, dsdt); // X_DSDT
-    point(false, rsdt + 36, 4, fadt);
-    point(false, rsdt + 40, 4, madt);
+    for (std::size_t index = 0; index < listed.size(); ++index) {
+        point(false, rsdt + 36 + static_cast<std::uint32_t>(4 * index), 4, listed[index]);
+        point(false, xsdt + 36 + static_cast<std::uint32_t>(8 * index), 8, listed[index]);
+    }
 
-    set.rsdp.assign(20, 0);
+    // ACPI 2.0 RSDP: RSDT and XSDT, two checksums (first 20 bytes, all 36).
+    set.rsdp.assign(36, 0);
     std::memcpy(set.rsdp.data(), "RSD PTR ", 8);
     std::memcpy(&set.rsdp[9], "VIRTUA", 6);
-    set.rsdp[15] = 0; // ACPI 1.0 RSDP: RSDT only.
+    set.rsdp[15] = 2;
+    WriteLittleEndian(set.rsdp, 20, 4, 36);
     point(true, 16, 4, rsdt);
+    point(true, 24, 8, xsdt);
 
     // Checksums after every pointer: the loader patches pointers first.
     const auto sum = [&set](std::uint32_t table) {
@@ -405,8 +534,11 @@ AcpiTableSet BuildAcpiTableSet(const AcpiConfig& config)
     sum(dsdt);
     sum(fadt);
     sum(madt);
+    if (config.hpet) sum(listed.back());
     sum(rsdt);
-    set.checksums.push_back({true, 0, 20, 8});
+    sum(xsdt);
+    set.checksums.push_back({true, 0, 20, 8});  // ACPI 1.0 part first: the
+    set.checksums.push_back({true, 0, 36, 32}); // extended sum covers it.
     Validate(set);
     return set;
 }

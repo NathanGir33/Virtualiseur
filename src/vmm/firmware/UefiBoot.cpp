@@ -110,7 +110,11 @@ void ConfigureFwCfg(FwCfg& fwCfg, const GuestMemory& memory, std::uint32_t cpus,
     std::vector<std::uint8_t> bootorder(order.begin(), order.end());
     bootorder.push_back(0);
     fwCfg.AddFile("bootorder", std::move(bootorder));
-    fwCfg.Finalize();
+    // No 64-bit PCI window: OVMF then places 64-bit BARs (virtio-vga's
+    // BAR 4) below 4 GiB, inside the window the ACPI tables declare
+    // (otherwise at 32 GiB, outside it: Linux moves them, Windows may not).
+    fwCfg.AddFile("opt/ovmf/X-PciMmio64Mb", {'0'});
+    fwCfg.Finalize(); // Last: builds the file directory.
 }
 
 std::uint32_t FirmwareDebugPort::IoRead(std::uint16_t, std::uint8_t)

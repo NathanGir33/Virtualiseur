@@ -88,6 +88,7 @@
     <ClCompile Include="devices\VirtioBlk.cpp" />
     <ClCompile Include="devices\VirtioRng.cpp" />
     <ClCompile Include="devices\BochsDisplay.cpp" />
+    <ClCompile Include="devices\Hpet.cpp" />
     <ClCompile Include="devices\VirtioNet.cpp" />
     <ClCompile Include="devices\VirtioModern.cpp" />
     <ClCompile Include="devices\VirtioGpu.cpp" />
@@ -132,6 +133,7 @@
     <ClInclude Include="devices\VirtioBlk.h" />
     <ClInclude Include="devices\VirtioRng.h" />
     <ClInclude Include="devices\BochsDisplay.h" />
+    <ClInclude Include="devices\Hpet.h" />
     <ClInclude Include="devices\VirtioNet.h" />
     <ClInclude Include="devices\VirtioModern.h" />
     <ClInclude Include="devices\VirtioGpu.h" />
