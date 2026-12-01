@@ -8,8 +8,13 @@
 #include "VirtualDisk.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 
 namespace vmm {
@@ -23,6 +28,15 @@ public:
     static constexpr std::uint16_t kBusMasterBase = 0xC000;
 
     IdeController(const GuestMemory& memory, InterruptSink& sink, IoBus& ioBus);
+    ~IdeController() override;
+    IdeController(const IdeController&) = delete;
+    IdeController& operator=(const IdeController&) = delete;
+
+    // The lock that guards this controller (the VM-wide lock). Once set,
+    // CD-ROM reads in DMA mode run on a read thread, which takes it to finish
+    // the transfer (bus master, IRQ): the vCPU does not wait for the host
+    // file. PIO reads (firmware, boot loaders) stay synchronous.
+    void SetLock(DeviceLock& lock) noexcept { lock_ = &lock; }
 
     void AttachDisk(std::uint32_t channel, virtualiseur::whp::VirtualDisk* disk);
     void AttachCdrom(std::uint32_t channel, virtualiseur::whp::Iso9660Image* image);
@@ -119,10 +133,40 @@ private:
 
     void ExecutePacket(Channel& channel);
     void AtapiCheckCondition(Channel& channel, std::uint8_t key, std::uint8_t asc);
+    // A DMA packet command that ends in error: the bus master stops with its
+    // error and interrupt bits (Linux's ata_bmdma ignores an IRQ without the
+    // latter: "lost interrupt", then a 30 s timeout), then CHECK CONDITION.
+    void AtapiDmaCheckCondition(Channel& channel, std::uint8_t key, std::uint8_t asc);
     void AtapiStartPioPhase(Channel& channel);
     void AtapiReply(Channel& channel, std::vector<std::uint8_t> data, std::size_t allocationLength);
 
     bool DmaTransfer(Channel& channel, std::uint8_t* data, std::size_t length, bool toGuest);
+
+    // Asynchronous CD-ROM reads (DMA). One read at a time: one drive.
+    struct ReadJob {
+        std::size_t channel = 0;
+        virtualiseur::whp::Iso9660Image* iso = nullptr;
+        std::uint32_t lba = 0;
+        std::uint32_t count = 0;
+        std::uint64_t generation = 0;
+    };
+    void ReadThread(std::stop_token stop);
+    // A media change or a channel reset: a read in progress is dropped, and
+    // (media change) its image is no longer read once this returns. True if
+    // the channel had one (its command then still needs an answer).
+    bool CancelRead(std::size_t channel);
+    DeviceLock* lock_ = nullptr;
+    std::mutex readMutex_;
+    std::condition_variable readWake_;
+    std::condition_variable readIdle_;
+    std::optional<ReadJob> job_;
+    std::atomic_bool jobPosted_ = false; // A job waits (cheap check for the active wait).
+
+    bool reading_ = false;
+    std::size_t readingChannel_ = 0;
+    bool stopping_ = false;
+    std::array<std::uint64_t, 2> generation_{};
+    std::jthread reader_;
 
     const GuestMemory& memory_;
     InterruptSink& sink_;

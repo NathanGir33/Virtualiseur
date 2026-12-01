@@ -56,7 +56,7 @@ VirtualDisk VirtualDisk::CreateSparse(
         FILE_SHARE_READ,
         nullptr,
         CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+        FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         ThrowLastError("CreateFileW(CREATE_NEW)");
@@ -99,7 +99,7 @@ VirtualDisk VirtualDisk::Open(const std::filesystem::path& path, bool readOnly)
             current = current.parent_path() / layers.back().ParentName();
         }
         HANDLE base = CreateFileW(current.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
         if (base == INVALID_HANDLE_VALUE) ThrowLastError("CreateFileW(base du disque)");
         LARGE_INTEGER size{};
         if (!GetFileSizeEx(base, &size) || static_cast<std::uint64_t>(size.QuadPart) < layers.front().VirtualSize()) {
@@ -117,7 +117,7 @@ VirtualDisk VirtualDisk::Open(const std::filesystem::path& path, bool readOnly)
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+        FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         ThrowLastError("CreateFileW(OPEN_EXISTING)");
@@ -320,7 +320,7 @@ void VirtualDisk::PushLayer(const std::filesystem::path& newTop)
         if (!FlushFileBuffers(file_)) ThrowLastError("FlushFileBuffers");
         CloseHandle(file_);
         file_ = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) ThrowLastError("CreateFileW(base en lecture seule)");
     } else {
         layers_.front().Flush();

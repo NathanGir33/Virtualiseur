@@ -2,6 +2,8 @@
 
 #include "../core/Log.h"
 
+#include <algorithm>
+
 namespace vmm {
 namespace {
 constexpr std::uint8_t kStatusDriverOk = 0x04;
@@ -316,6 +318,10 @@ void VirtioModernDevice::ConfigWrite(std::uint32_t offset, std::uint8_t size, st
     // MSI-X enable / function mask, or INTx disable, may have changed.
     UpdateLine();
     SendPendingVectors();
+    if (DoorbellsNeedMsix() && MsixEnabled() && !doorbellsArmed_ &&
+        std::any_of(queueConfig_.begin(), queueConfig_.end(), [](const QueueConfig& queue) { return queue.enabled; })) {
+        ArmDoorbells();
+    }
 }
 
 // --- BAR1: MSI-X table and pending bits ----------------------------------------------------------
@@ -392,6 +398,7 @@ void VirtioModernDevice::MmioWrite(std::uint64_t address, std::uint8_t size, std
 void VirtioModernDevice::ArmDoorbells()
 {
     if (doorbellPartition_ == nullptr || doorbellsArmed_) return;
+    if (DoorbellsNeedMsix() && !MsixEnabled()) return; // Armed when MSI-X comes on (ConfigWrite).
     doorbellsArmed_ = true;
     bool ownEvents = false;
     for (std::uint16_t queue = 0; queue < queues_.size(); ++queue) {

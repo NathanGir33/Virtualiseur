@@ -49,12 +49,12 @@ Un double-clic sur une machine, ou **Démarrer** (Entrée), l'ouvre dans sa prop
 - **Souris** : une fois le système démarré, elle suit directement le curseur Windows (tablette virtio). Avant cela (installateur, démarrage), clique dans l'écran pour la capturer et appuie sur **Ctrl droit** pour la libérer.
 - **Fenêtre** : avec la carte virtio-gpu, la résolution de l'invité suit la fenêtre en direct pendant qu'on l'étire, et quand on l'agrandit (*Affichage → Résolution de l'invité adaptée à la fenêtre*, par défaut). La largeur de la fenêtre avance alors par pas de 8 pixels : Linux n'accepte que des largeurs d'écran multiples de 8, et l'image reste ainsi au pixel près, sans bandes noires. *Résolution fixe, image mise à l'échelle* garde la résolution de l'invité et agrandit ou réduit l'image ; dans ce mode, *Fenêtre à la taille de l'écran invité* remet la fenêtre à l'échelle 1:1.
 - **Plein écran** : **Ctrl droit + F** ou *Affichage → Plein écran*. L'invité passe à la résolution de l'écran. En amenant la souris en haut de l'écran, une barre propose le menu et « Quitter le plein écran ». La case « Démarrer en plein écran » de la page Affichage ouvre directement la machine ainsi.
-- **Menu Machine** : pause et reprise, Ctrl+Alt+Suppr, arrêt ACPI, redémarrage, extinction forcée.
+- **Menu Machine** : pause et reprise, Ctrl+Alt+Suppr, arrêt propre, redémarrage, extinction forcée.
 - **Fermer la fenêtre** : elle propose un arrêt propre (ACPI) ou une extinction immédiate.
 
 Le gestionnaire affiche l'état de chaque VM (en marche, en pause, éteinte) et offre les mêmes commandes. Une VM éteinte peut être supprimée avec **Supprimer** : son dossier et son disque sont effacés après confirmation.
 
-**Arrêt ACPI et GNOME** : sur l'écran de connexion (et selon les réglages, dans la session), GNOME réagit au bouton d'alimentation par une **mise en veille** et non par un arrêt : l'écran devient noir. Une touche ou un nouvel arrêt ACPI réveille la machine. Pour que le bouton éteigne vraiment : *Paramètres → Énergie → Bouton d'alimentation → Éteindre* dans l'invité.
+**Arrêt propre et GNOME** : avec les outils invité (qemu-guest-agent), *Arrêter* éteint proprement le système quels que soient ses réglages. Sans eux, c'est le bouton d'alimentation ACPI, auquel GNOME réagit, sur l'écran de connexion (et selon les réglages, dans la session), par une **mise en veille** et non par un arrêt : l'écran devient noir. Une touche ou un nouvel arrêt réveille la machine. Pour que le bouton éteigne vraiment : *Paramètres → Énergie → Bouton d'alimentation → Éteindre* dans l'invité, ou installer les outils invité.
 
 ## 5. Après l'installation
 

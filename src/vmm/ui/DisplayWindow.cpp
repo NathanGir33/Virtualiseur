@@ -925,7 +925,7 @@ LRESULT DisplayWindow::Handle(UINT message, WPARAM wParam, LPARAM lParam)
         constexpr int kShutdown = 1001;
         constexpr int kPowerOff = 1002;
         const TASKDIALOG_BUTTON buttons[] = {
-            {kShutdown, L"Arrêt propre\nEnvoie le bouton d'alimentation ACPI : le système invité s'éteint lui-même."},
+            {kShutdown, L"Arrêt propre\nLe système invité s'éteint lui-même (qemu-guest-agent, sinon bouton d'alimentation ACPI)."},
             {kPowerOff, L"Éteindre immédiatement\nComme couper le courant : les données non enregistrées sont perdues."},
         };
         TASKDIALOGCONFIG dialog{sizeof(dialog)};

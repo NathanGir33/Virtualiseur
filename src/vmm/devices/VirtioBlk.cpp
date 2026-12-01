@@ -58,7 +58,36 @@ std::uint8_t VirtioBlk::ReadDeviceConfig(std::uint32_t offset)
 
 void VirtioBlk::QueueNotify(std::uint16_t)
 {
-    SetEvent(wake_);
+    // The UEFI firmware and boot loaders (no MSI-X) wait for each request
+    // by polling with a growing back-off (EDK2's VirtioFlush): answered on
+    // this vCPU, before the guest polls, a kernel and its initrd load at
+    // disk speed. With MSI-X (the guest's own driver): the I/O thread.
+    if (DriverUsesMsix()) {
+        SetEvent(wake_);
+        return;
+    }
+    if (Drain()) {
+        const DeviceGuard guard(lock_);
+        SignalUsedBuffers(0);
+    }
+}
+
+bool VirtioBlk::Drain()
+{
+    const std::lock_guard guard(queueMutex_);
+    auto& queue = queues_[0];
+    VirtQueue::Element element;
+    bool completedAny = false;
+    while (queue.Pop(memory_, element)) {
+        std::uint32_t written = 0;
+        const auto status = Execute(element, written);
+        const auto& last = element.writable.empty() ? VirtQueue::Buffer{0, 0} : element.writable.back();
+        if (last.length != 0) (void)memory_.WriteValue(last.address + last.length - 1, status);
+        queue.Push(memory_, element.head, written + 1);
+        ++completed_;
+        completedAny = true;
+    }
+    return completedAny;
 }
 
 void VirtioBlk::DeviceReset()
@@ -152,22 +181,7 @@ void VirtioBlk::Worker(std::stop_token stop)
     while (!stop.stop_requested()) {
         WaitForSingleObject(wake_, INFINITE);
         if (stop.stop_requested()) break;
-        bool completedAny = false;
-        {
-            const std::lock_guard guard(queueMutex_);
-            auto& queue = queues_[0];
-            VirtQueue::Element element;
-            while (queue.Pop(memory_, element)) {
-                std::uint32_t written = 0;
-                const auto status = Execute(element, written);
-                const auto& last = element.writable.empty() ? VirtQueue::Buffer{0, 0} : element.writable.back();
-                if (last.length != 0) (void)memory_.WriteValue(last.address + last.length - 1, status);
-                queue.Push(memory_, element.head, written + 1);
-                ++completed_;
-                completedAny = true;
-            }
-        }
-        if (completedAny) {
+        if (Drain()) {
             const DeviceGuard guard(lock_);
             SignalUsedBuffers(0);
         }

@@ -3,6 +3,7 @@
 #include "../core/Log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -89,6 +90,85 @@ IdeController::IdeController(const GuestMemory& memory, InterruptSink& sink, IoB
     ioBus.Register(0x3F6, 1, this);
     ioBus.Register(0x170, 8, this);
     ioBus.Register(0x376, 1, this);
+    reader_ = std::jthread([this](std::stop_token stop) { ReadThread(stop); });
+}
+
+IdeController::~IdeController()
+{
+    {
+        const std::lock_guard guard(readMutex_);
+        stopping_ = true;
+    }
+    readWake_.notify_all();
+    if (reader_.joinable()) reader_.join();
+}
+
+bool IdeController::CancelRead(std::size_t channel)
+{
+    std::unique_lock guard(readMutex_);
+    ++generation_[channel];
+    bool cancelled = reading_ && readingChannel_ == channel;
+    if (job_ && job_->channel == channel) {
+        job_.reset();
+        cancelled = true;
+    }
+    readIdle_.wait(guard, [this] { return !reading_; });
+    return cancelled;
+}
+
+void IdeController::ReadThread(std::stop_token stop)
+{
+    SetThreadDescription(GetCurrentThread(), L"CD-ROM (lectures DMA)");
+    bool busy = false;
+    for (;;) {
+        // Reads come in bursts (the guest reads ahead): after one, wait
+        // actively a little for the next before sleeping. Waking this thread
+        // from the condition variable costs up to ~0.6 ms on Windows, paid by
+        // a guest that waits for every read (tens of thousands at boot).
+        if (busy) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+            while (!jobPosted_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) YieldProcessor();
+        }
+        ReadJob job;
+        {
+            std::unique_lock guard(readMutex_);
+            readWake_.wait(guard, [&] { return stopping_ || stop.stop_requested() || job_.has_value(); });
+            busy = true;
+            jobPosted_.store(false, std::memory_order_relaxed);
+            if (stopping_ || stop.stop_requested()) return;
+            job = *job_;
+            job_.reset();
+            reading_ = true;
+            readingChannel_ = job.channel;
+        }
+        // The host file, without any lock: the vCPUs keep running.
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(job.count) * kCdBlockSize);
+        bool ok = true;
+        try {
+            job.iso->ReadLogicalBlocks(job.lba, std::as_writable_bytes(std::span(data)));
+        } catch (const std::exception& error) {
+            VMM_WARN("CD-ROM: lecture du bloc %u impossible: %s", job.lba, error.what());
+            ok = false;
+        }
+        {
+            const std::lock_guard guard(readMutex_);
+            reading_ = false;
+        }
+        readIdle_.notify_all();
+        // Then the transfer, as the vCPU would have done it (bus master, IRQ 15).
+        const DeviceGuard device(*lock_);
+        {
+            const std::lock_guard guard(readMutex_);
+            if (job.generation != generation_[job.channel]) continue; // Media changed or channel reset.
+        }
+        auto& channel = channels_[job.channel];
+        if (!ok) {
+            AtapiDmaCheckCondition(channel, 0x03, 0x11);
+            continue;
+        }
+        const auto length = data.size();
+        AtapiReply(channel, std::move(data), length);
+    }
 }
 
 void IdeController::AttachDisk(std::uint32_t channel, virtualiseur::whp::VirtualDisk* disk)
@@ -137,6 +217,8 @@ void IdeController::ChangeCdromMedia(virtualiseur::whp::Iso9660Image* image)
 {
     for (auto& channel : channels_) {
         if (channel.kind != Kind::Cdrom) continue;
+        // The old image may go away once this returns.
+        const bool interrupted = CancelRead(static_cast<std::size_t>(&channel - channels_.data()));
         const bool hadMedium = channel.iso != nullptr && !channel.ejected;
         channel.iso = image;
         channel.ejected = image == nullptr;
@@ -145,6 +227,18 @@ void IdeController::ChangeCdromMedia(virtualiseur::whp::Iso9660Image* image)
             channel.unitAttention = true;
         } else if (hadMedium) {
             channel.mediaEvent = 3; // MediaRemoval.
+        }
+        if (interrupted) {
+            // The read the disc change cut short ends now, as on a real
+            // drive: "medium not present", or "medium may have changed"
+            // (that unit attention is then reported). Otherwise the guest
+            // would wait for it until its timeout (30 s, then retries).
+            if (image != nullptr) {
+                channel.unitAttention = false;
+                AtapiDmaCheckCondition(channel, 0x06, 0x28);
+            } else {
+                AtapiDmaCheckCondition(channel, 0x02, 0x3A);
+            }
         }
         return;
     }
@@ -312,6 +406,7 @@ void IdeController::ControlWrite(Channel& channel, std::uint8_t value)
     const bool reset = (value & 0x04) != 0;
     if (channel.kind == Kind::None) return;
     if (reset && !wasReset) {
+        CancelRead(static_cast<std::size_t>(&channel - channels_.data()));
         channel.status = kStatusBsy;
         channel.transfer = Transfer::None;
     } else if (!reset && wasReset) {
@@ -341,6 +436,10 @@ void IdeController::SetSignature(Channel& channel)
 
 void IdeController::RaiseIrq(Channel& channel)
 {
+    // PIIX: the bus master status "interrupt" bit latches the drive's INTRQ,
+    // with or without DMA. Linux's ata_bmdma ignores an IRQ of a DMA command
+    // without it (an error reply before any transfer: "lost interrupt").
+    channel.bmStatus |= 0x04;
     if ((channel.control & 0x02) != 0) return; // nIEN
     if (channel.irqLine) sink_.SetGsi(IsaIrqToGsi(channel.irq), false);
     channel.irqLine = true;
@@ -723,6 +822,12 @@ void IdeController::ExecuteAtapiCommand(Channel& channel, std::uint8_t command)
     }
 }
 
+void IdeController::AtapiDmaCheckCondition(Channel& channel, std::uint8_t key, std::uint8_t asc)
+{
+    channel.bmStatus = static_cast<std::uint8_t>((channel.bmStatus & ~0x01) | 0x04 | 0x02);
+    AtapiCheckCondition(channel, key, asc);
+}
+
 void IdeController::AtapiCheckCondition(Channel& channel, std::uint8_t key, std::uint8_t asc)
 {
     channel.senseKey = key;
@@ -861,6 +966,19 @@ void IdeController::ExecutePacket(Channel& channel)
         if (count == 0) return Complete(channel);
         if (lba > totalBlocks || count > totalBlocks - lba || count > 32768) {
             return AtapiCheckCondition(channel, 0x05, 0x21);
+        }
+        if ((channel.feature & 0x01) != 0 && lock_ != nullptr) {
+            // DMA: read on the read thread, the drive busy meanwhile.
+            channel.status = kStatusBsy;
+            channel.transfer = Transfer::None;
+            {
+                const std::lock_guard guard(readMutex_);
+                const auto index = static_cast<std::size_t>(&channel - channels_.data());
+                job_ = ReadJob{index, channel.iso, lba, count, generation_[index]};
+            }
+            jobPosted_.store(true, std::memory_order_release);
+            readWake_.notify_one();
+            return;
         }
         std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * kCdBlockSize);
         try {

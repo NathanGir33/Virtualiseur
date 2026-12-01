@@ -355,6 +355,17 @@ QemuGuestAgent::FreezeResult QemuGuestAgent::Freeze(std::chrono::milliseconds ti
     return result;
 }
 
+bool QemuGuestAgent::RequestShutdown()
+{
+    if (!open_ || !answering_) return false;
+    const std::lock_guard exchange(exchangeMutex_);
+    // Resynchronized first: the command must not be glued to a partial input.
+    if (!Synchronize()) return false;
+    synchronized_ = true;
+    Write("{\"execute\":\"guest-shutdown\",\"arguments\":{\"mode\":\"powerdown\"}}\n");
+    return true;
+}
+
 void QemuGuestAgent::Thaw()
 {
     const std::lock_guard exchange(exchangeMutex_);

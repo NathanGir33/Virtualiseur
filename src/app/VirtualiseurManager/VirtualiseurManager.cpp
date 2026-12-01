@@ -645,7 +645,7 @@ void AcpiShutdown()
     if (vm == nullptr) return;
     const auto reply = SendCommand(vm->config.name, "acpi-shutdown");
     if (!reply) SetStatus(L"La machine ne répond pas.");
-    else if (*reply == "ignored") SetStatus(L"Le système invité n'a pas pris en compte le bouton d'alimentation ACPI.");
+    else if (*reply == "ignored") SetStatus(L"Le système invité n'a pas pris en compte la demande d'arrêt (ni agent, ni bouton ACPI).");
     else SetStatus(L"Signal d'arrêt envoyé : le système invité s'éteint proprement.");
 }
 
@@ -703,7 +703,7 @@ void ShowContextMenu(POINT screen)
         const bool live = !stopped;
         AppendMenuW(menu, MF_STRING | (stopped ? 0 : MF_GRAYED), IdStart, L"&Démarrer");
         AppendMenuW(menu, MF_STRING | (live ? 0 : MF_GRAYED), IdPause, vm->state == RunState::Paused ? L"&Reprendre" : L"&Pause");
-        AppendMenuW(menu, MF_STRING | (live ? 0 : MF_GRAYED), IdShutdown, L"&Arrêt ACPI");
+        AppendMenuW(menu, MF_STRING | (live ? 0 : MF_GRAYED), IdShutdown, L"&Arrêt propre");
         AppendMenuW(menu, MF_STRING | (live ? 0 : MF_GRAYED), IdPowerOff, L"É&teindre");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (stopped ? 0 : MF_GRAYED), IdSettings, L"&Configuration…");
@@ -1308,7 +1308,7 @@ void CreateControls(HWND window)
     HMENU machine = CreatePopupMenu();
     AppendMenuW(machine, MF_STRING, IdStart, L"&Démarrer\tEntrée");
     AppendMenuW(machine, MF_STRING, IdPause, L"&Pause");
-    AppendMenuW(machine, MF_STRING, IdShutdown, L"&Arrêt ACPI");
+    AppendMenuW(machine, MF_STRING, IdShutdown, L"&Arrêt propre");
     AppendMenuW(machine, MF_STRING, IdReset, L"&Redémarrer (reset)");
     AppendMenuW(machine, MF_STRING, IdPowerOff, L"É&teindre");
     AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
@@ -1344,7 +1344,7 @@ void CreateControls(HWND window)
     addButton(IdDelete, ui::glyph::kDelete, L"Supprimer", ToolbarColor(IdDelete));
     addButton(IdStart, ui::glyph::kPlay, L"Démarrer", ToolbarColor(IdStart));
     addButton(IdPause, ui::glyph::kPause, L"Pause", ToolbarColor(IdPause));
-    addButton(IdShutdown, ui::glyph::kPower, L"Arrêt ACPI", ToolbarColor(IdShutdown));
+    addButton(IdShutdown, ui::glyph::kPower, L"Arrêter", ToolbarColor(IdShutdown));
     addButton(IdPowerOff, ui::glyph::kStop, L"Éteindre", ToolbarColor(IdPowerOff));
 
     g_list = CreateWindowExW(0, WC_LISTBOXW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY |

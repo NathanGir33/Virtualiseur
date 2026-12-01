@@ -83,6 +83,12 @@ protected:
     // An event the doorbell of `queue` signals directly (a worker thread's
     // wake-up event), bypassing QueueNotify; nullptr to use QueueNotify.
     virtual HANDLE NotifyEvent(std::uint16_t /*queue*/) { return nullptr; }
+    // Doorbells only once the driver enables MSI-X. Before (UEFI firmware,
+    // boot loaders: they poll, without interrupts), each notification exits
+    // to the vCPU and the device can answer before the guest polls again.
+    virtual bool DoorbellsNeedMsix() const { return false; }
+    // The driver enabled MSI-X (an OS driver; firmware drivers poll).
+    bool DriverUsesMsix() const noexcept { return MsixEnabled(); }
     // For a device's own worker woken by its NotifyEvent: QueueNotify under Lock().
     void ServiceQueue(std::uint16_t queue);
     virtual void DeviceReset() {}

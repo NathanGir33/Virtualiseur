@@ -9,6 +9,7 @@
 #include "devices/Pci.h"
 #include "devices/Ps2Controller.h"
 #include "devices/VirtioBlk.h"
+#include "devices/VirtioRng.h"
 #include "devices/VirtioNet.h"
 #include "devices/VirtioSound.h"
 #include "devices/Virtio9p.h"
@@ -77,6 +78,7 @@ constexpr std::uint8_t kVirtioSerialSlot = 7;
 constexpr std::uint8_t kVirtioSoundSlot = 8;
 constexpr std::uint8_t kQemuAgentSlot = 9;
 constexpr std::uint8_t kShareSlot = 10;     // 10, 11, 12: one virtio-9p card per shared folder.
+constexpr std::uint8_t kVirtioRngSlot = 13;
 constexpr std::uint32_t kVirtioNetGsi = 11;
 constexpr std::uint32_t kVirtioBlkGsi = 10;
 constexpr std::uint32_t kVirtioGpuGsi = 16;
@@ -85,6 +87,7 @@ constexpr std::uint32_t kVirtioSerialGsi = 18;
 constexpr std::uint32_t kVirtioSoundGsi = 19;
 constexpr std::uint32_t kQemuAgentGsi = 20;
 constexpr std::uint32_t kShareGsi = 21;      // 21, 22, 23.
+constexpr std::uint32_t kVirtioRngGsi = 5;   // Free ISA line; the guest driver uses MSI-X anyway.
 constexpr std::uint32_t kVirtioMmioBase = 0xFE000000;
 
 std::string PathUtf8(const std::filesystem::path& path)
@@ -279,6 +282,7 @@ void Vm::BuildDevices()
 
     auto ide = std::make_unique<IdeController>(*memory_, *sink, ioBus_);
     ide_ = ide.get();
+    ide_->SetLock(deviceLock_); // Its ports use the VM-wide lock.
     pciBus_->Add(1, 1, ide.get());
     pciFunctions_.push_back(std::move(ide));
     if (disk_ && config_.diskBus == DiskBus::Ide) ide_->AttachDisk(0, &*disk_);
@@ -407,6 +411,14 @@ void Vm::BuildDevices()
         }
     }
 
+    {
+        // Entropy for the guest from its first boot (Windows system RNG).
+        auto rng = std::make_unique<VirtioRng>(*memory_, placement(kVirtioRngSlot, kVirtioRngGsi));
+        virtioRng_ = rng.get();
+        pciBus_->Add(kVirtioRngSlot, 0, rng.get());
+        pciFunctions_.push_back(std::move(rng));
+    }
+
     std::vector<PciInterruptRoute> shareRoutes;
     std::vector<std::string> shareTags;
     for (std::size_t index = 0; index < config_.shares.size(); ++index) {
@@ -440,7 +452,8 @@ void Vm::BuildDevices()
                       {kVirtioTabletSlot, static_cast<std::uint8_t>(kVirtioTabletGsi)},
                       {kVirtioSerialSlot, static_cast<std::uint8_t>(kVirtioSerialGsi)},
                       {kVirtioSoundSlot, static_cast<std::uint8_t>(kVirtioSoundGsi)},
-                      {kQemuAgentSlot, static_cast<std::uint8_t>(kQemuAgentGsi)}};
+                      {kQemuAgentSlot, static_cast<std::uint8_t>(kQemuAgentGsi)},
+                      {kVirtioRngSlot, static_cast<std::uint8_t>(kVirtioRngGsi)}};
     acpi.pciRoutes.insert(acpi.pciRoutes.end(), shareRoutes.begin(), shareRoutes.end());
     // qemu-guest-agent mounts them in the guest on /mnt/<tag> when it connects.
     if (qemuAgent_) qemuAgent_->SetShares(std::move(shareTags));
@@ -745,8 +758,15 @@ void Vm::Reset()
 bool Vm::AcpiShutdown()
 {
     if (state_ == VmState::Paused) Resume();
+    // Not under the device lock: the agent answers through virtio-serial.
+    if (qemuAgent_ && qemuAgent_->RequestShutdown()) {
+        VMM_INFO("Arrêt demandé à qemu-guest-agent (guest-shutdown) : le système invité s'éteint proprement.");
+        return true;
+    }
     const DeviceGuard guard(deviceLock_);
-    return acpi_->PressPowerButton();
+    const bool pressed = acpi_->PressPowerButton();
+    if (pressed) VMM_INFO("Arrêt : bouton d'alimentation ACPI pressé (pas de qemu-guest-agent).");
+    return pressed;
 }
 
 bool Vm::CdromEjected() const
@@ -1059,6 +1079,7 @@ std::string Vm::Statistics() const
          << " irq_ioapic=" << ioApic_->DeliveredCount() << " irq_msi=" << ioApic_->MsiCount()
          << " ticks_pit=" << pit_->TimerInterrupts();
     if (virtioBlk_ != nullptr) text << " virtio_blk=" << virtioBlk_->CompletedRequests();
+    if (virtioRng_ != nullptr) text << " rng_octets=" << virtioRng_->BytesProvided();
     if (virtioGpu_ != nullptr) {
         text << " gpu_flush=" << virtioGpu_->Flushes();
         if (virtioGpu_->Accelerated()) text << " gpu_submit_3d=" << virtioGpu_->Submits();

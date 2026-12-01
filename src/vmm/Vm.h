@@ -147,7 +147,9 @@ public:
     void Resume();
     void PowerOff();
     void Reset();
-    // Presses the ACPI power button. Returns false if the guest ignores it.
+    // Clean shutdown: through qemu-guest-agent when it answers (guest-shutdown;
+    // the power button may only suspend a desktop), else the ACPI power
+    // button. Returns false if the guest ignores both.
     bool AcpiShutdown();
 
     VmState State() const noexcept { return state_.load(); }
@@ -297,6 +299,7 @@ private:
     std::vector<std::unique_ptr<PciFunction>> pciFunctions_;
     IdeController* ide_ = nullptr;
     VirtioBlk* virtioBlk_ = nullptr;
+    class VirtioRng* virtioRng_ = nullptr;
     VirtioNet* virtioNet_ = nullptr;
     VirtioGpu* virtioGpu_ = nullptr;
     VirtioTablet* tablet_ = nullptr;

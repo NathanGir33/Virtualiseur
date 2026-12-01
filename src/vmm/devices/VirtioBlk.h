@@ -28,10 +28,14 @@ protected:
     void QueueNotify(std::uint16_t queue) override;
     // With doorbells, a guest kick wakes the I/O thread directly.
     HANDLE NotifyEvent(std::uint16_t) override { return wake_; }
+    // Firmware phase (no MSI-X): requests run on the notifying vCPU, see QueueNotify.
+    bool DoorbellsNeedMsix() const override { return true; }
     void DeviceReset() override;
 
 private:
     void Worker(std::stop_token stop);
+    // Runs every available request (queueMutex_); true if any completed.
+    bool Drain();
     std::uint8_t Execute(const VirtQueue::Element& element, std::uint32_t& written);
 
     virtualiseur::whp::VirtualDisk& disk_;

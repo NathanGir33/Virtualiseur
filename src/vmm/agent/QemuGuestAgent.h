@@ -71,6 +71,11 @@ public:
     };
     FreezeResult Freeze(std::chrono::milliseconds timeout);
     void Thaw();
+    // Clean shutdown through the agent (guest-shutdown, powerdown): the
+    // system stops its services and syncs its file systems whatever its
+    // power button does (GNOME suspends by default). False when the agent
+    // does not answer; no reply is expected otherwise (the guest goes down).
+    bool RequestShutdown();
 
 private:
     void Worker();
