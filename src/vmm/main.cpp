@@ -71,7 +71,8 @@ void PrintUsage()
         "  --snapshot list|take <nom>|restore <n>|delete <n>\n"
         "                            Instantanés du disque (--disk), machine éteinte ; ne démarre pas la VM\n"
         "  --hyperv on|off           Enlightenments Hyper-V : horloge TSC de référence, timers synthétiques (défaut on)\n"
-        "  --hpet on|off             HPET en 0xFED00000 (table ACPI et périphérique ; défaut off)\n"
+        "  --hpet auto|on|off        HPET en 0xFED00000 (table ACPI et périphérique) ; auto (défaut) : seulement avec\n"
+        "                            --hyperv off (Windows y prend alors le HPET plutôt que l'IRQ périodique du RTC)\n"
         "  --gpu-share on|off        3D virgl : écran affiché depuis une texture Direct3D partagée, sans relecture (défaut on)\n"
         "  --preseed <fichier>       Installation Debian automatique (fichier preseed)\n"
         "  --guest-tools on|off      Installer Debian : ajoute spice-vdagent (presse-papiers, fichiers)\n"
@@ -270,7 +271,8 @@ Options ParseOptions(const std::vector<std::string>& args)
             const auto& value = next();
             if (value == "on") options.vm.hpet = true;
             else if (value == "off") options.vm.hpet = false;
-            else throw std::invalid_argument("--hpet attend on ou off.");
+            else if (value == "auto") options.vm.hpet.reset();
+            else throw std::invalid_argument("--hpet attend auto, on ou off.");
         } else if (option == "--hyperv") {
             const auto& value = next();
             if (value == "on") options.vm.hyperv = true;
@@ -499,6 +501,7 @@ void ControlThread(std::stop_token stop, VmSlot& slot, std::wstring pipeName)
                 }
                 else if (command == "cable") reply = vm->CableConnected() ? "on" : "off";
                 else if (command == "regs") reply = vm->DebugState();
+                else if (command.rfind("agent ", 0) == 0) reply = vm->AgentCommand(command.substr(6));
                 else if (command.rfind("keys ", 0) == 0) {
                     const auto unknown = vm->PressKeys(command.substr(5));
                     reply = unknown.empty() ? "ok" : "error: touche inconnue « " + unknown + " »";

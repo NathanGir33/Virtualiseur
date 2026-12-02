@@ -366,6 +366,15 @@ bool QemuGuestAgent::RequestShutdown()
     return true;
 }
 
+std::optional<std::string> QemuGuestAgent::RawCommand(const std::string& json, std::chrono::milliseconds timeout)
+{
+    if (!open_ || !answering_) return std::nullopt;
+    const std::lock_guard exchange(exchangeMutex_);
+    if (!Synchronize()) return std::nullopt;
+    synchronized_ = true;
+    return Call(json, timeout);
+}
+
 void QemuGuestAgent::Thaw()
 {
     const std::lock_guard exchange(exchangeMutex_);

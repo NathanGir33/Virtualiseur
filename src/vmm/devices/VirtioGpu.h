@@ -99,7 +99,9 @@ public:
 
 protected:
     void RamBarChanged(std::uint32_t index, std::uint32_t base, bool mapped) override;
-    std::uint64_t DeviceFeatures() const override { return virgl_ ? 1ull : 0; } // VIRTIO_GPU_F_VIRGL.
+    // VIRTIO_GPU_F_EDID always (the window's size as the native mode: Windows'
+    // viogpudo switches to it), VIRTIO_GPU_F_VIRGL with virglrenderer.
+    std::uint64_t DeviceFeatures() const override { return kFeatureEdid | (virgl_ ? kFeatureVirgl : 0); }
     std::uint8_t ReadDeviceConfig(std::uint32_t offset) override;
     void WriteDeviceConfig(std::uint32_t offset, std::uint8_t value) override;
     void QueueNotify(std::uint16_t queue) override;
@@ -136,6 +138,10 @@ private:
     std::uint32_t TransferToHost(const std::vector<std::uint8_t>& request);
     std::uint32_t SetScanout(const std::vector<std::uint8_t>& request);
     std::uint32_t Flush(const std::vector<std::uint8_t>& request);
+    // GET_EDID: an EDID whose preferred mode is the current display size.
+    std::uint32_t GetEdid(const std::vector<std::uint8_t>& request, std::vector<std::uint8_t>& response) const;
+    static constexpr std::uint64_t kFeatureVirgl = 1ull << 0;
+    static constexpr std::uint64_t kFeatureEdid = 1ull << 1;
     void UpdateCursor(const std::vector<std::uint8_t>& request, bool move);
     bool CopyFromBacking(const Resource& resource, std::uint64_t offset, std::uint8_t* destination,
                          std::size_t length) const;
@@ -206,6 +212,7 @@ private:
     std::atomic_uint32_t displayWidth_;
     std::atomic_uint32_t displayHeight_;
     std::uint32_t eventsRead_ = 0;
+    mutable std::atomic<std::uint64_t> lastEdidSize_ = 0; // width << 32 | height of the last EDID served (log).
     std::map<std::uint32_t, std::shared_ptr<Resource>> resources_;
     std::uint64_t resourceBytes_ = 0;
 

@@ -116,7 +116,12 @@ struct VmConfig {
     bool microphone = false;       // Host microphone recorded by the guest (otherwise: silence).
     std::vector<SharedFolder> shares; // Up to kMaxShares, one virtio-9p card each.
     bool hyperv = true;            // Hyper-V enlightenments (reference TSC page, synthetic timers).
-    bool hpet = false;             // HPET at 0xFED00000 (each counter read is an MMIO exit).
+    // HPET at 0xFED00000. Unset (auto): only without the Hyper-V
+    // enlightenments. Measured on Windows 10 (phase E): with them, Windows
+    // keeps its synthetic timers and never uses the HPET (24 exits/s at idle
+    // either way); without them, it ticks on the RTC's periodic interrupt
+    // (6 000 port exits/s) unless an HPET is there (460 exits/s).
+    std::optional<bool> hpet;
     bool gpuShare = true;          // virgl screen shown from a shared Direct3D texture (no readback).
     Firmware firmware = Firmware::LinuxDirect;
     std::filesystem::path uefiCode; // OVMF_CODE (default: firmware\OVMF_CODE_4M.fd next to the VMM).
@@ -165,6 +170,8 @@ public:
     // the power button may only suspend a desktop), else the ACPI power
     // button. Returns false if the guest ignores both.
     bool AcpiShutdown();
+    // Control pipe "agent <json>": the guest agent's reply, or "error: ...".
+    std::string AgentCommand(const std::string& json);
 
     VmState State() const noexcept { return state_.load(); }
     const std::string& BootDescription() const noexcept { return bootDescription_; }
@@ -369,6 +376,12 @@ private:
     std::atomic_uint64_t exits_ = 0;
     std::atomic_uint64_t ioExits_ = 0;
     std::atomic_uint64_t mmioExits_ = 0;
+    // The other exit reasons (Statistics: where an idle guest spends its exits).
+    std::atomic_uint64_t canceledExits_ = 0;
+    std::atomic_uint64_t eoiExits_ = 0;
+    std::atomic_uint64_t haltExits_ = 0;
+    std::atomic_uint64_t msrExits_ = 0;
+    std::atomic_uint64_t cpuidExits_ = 0;
     // Accesses per I/O port (diagnostic: the busiest ones appear in Statistics()).
     std::unique_ptr<std::atomic_uint32_t[]> portCounts_ = std::make_unique<std::atomic_uint32_t[]>(65536);
     std::atomic_uint64_t unhandledPorts_ = 0;

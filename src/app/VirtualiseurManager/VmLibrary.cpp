@@ -162,7 +162,8 @@ std::optional<VmEntry> LoadEntry(const fs::path& directory)
         c.boot = boot == L"cdrom" ? BootOrder::Cdrom : boot == L"disk" ? BootOrder::Disk : BootOrder::Auto;
         c.rtcLocal = IniRead(file, L"rtc", L"utc") == L"local";
         c.hyperv = IniFlag(file, L"hyperv", true);
-        c.hpet = IniFlag(file, L"hpet", false);
+        c.hpet = IniRead(file, L"hpet", L"auto");
+        if (c.hpet != L"on" && c.hpet != L"off") c.hpet.clear(); // Auto.
         c.firmware = IniRead(file, L"firmware", L"linux") == L"uefi" ? Firmware::Uefi : Firmware::LinuxDirect;
         c.os = IniRead(file, L"os");
         if (c.os.empty()) c.os = DetectOsFromIso(c.iso);
@@ -426,7 +427,7 @@ void SaveConfig(const VmEntry& entry)
     put(L"boot", c.boot == BootOrder::Cdrom ? L"cdrom" : c.boot == BootOrder::Disk ? L"disk" : L"auto");
     put(L"rtc", c.rtcLocal ? L"local" : L"utc");
     put(L"hyperv", c.hyperv ? L"on" : L"off");
-    put(L"hpet", c.hpet ? L"on" : L"off");
+    put(L"hpet", c.hpet.empty() ? L"auto" : c.hpet);
     put(L"firmware", c.firmware == Firmware::Uefi ? L"uefi" : L"linux");
     put(L"uuid", c.uuid);
     put(L"clone_of", c.cloneOf.wstring());
@@ -649,7 +650,7 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
                     L" --guest-tools " + (c.guestTools ? L"on" : L"off") +
                     L" --rtc " + (c.rtcLocal ? L"local" : L"utc") +
                     L" --hyperv " + (c.hyperv ? L"on" : L"off") +
-                    L" --hpet " + (c.hpet ? L"on" : L"off") +
+                    L" --hpet " + (c.hpet.empty() ? std::wstring(L"auto") : c.hpet) +
                     L" --firmware " + (c.firmware == Firmware::Uefi ? L"uefi" : L"linux") +
                     L" --serial-log " + QuoteArgument((vm.directory / L"serial.log").wstring()) +
                     L" --log " + QuoteArgument((vm.directory / L"vmm.log").wstring());

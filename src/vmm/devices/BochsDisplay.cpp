@@ -25,6 +25,8 @@ constexpr std::uint16_t kGetCaps = 0x02;
 constexpr std::uint16_t kLinearFramebuffer = 0x40;
 constexpr std::uint16_t kId5 = 0xB0C5;
 
+} // namespace
+
 // EDID 1.4 block with one preferred mode: OVMF picks its resolution from
 // it, so the firmware screen already has the window's size.
 std::array<std::uint8_t, 128> BuildEdid(std::uint32_t width, std::uint32_t height)
@@ -84,8 +86,6 @@ std::array<std::uint8_t, 128> BuildEdid(std::uint32_t width, std::uint32_t heigh
     e[127] = static_cast<std::uint8_t>(0x100 - sum);
     return e;
 }
-
-} // namespace
 
 BochsDisplay::BochsDisplay(std::uint32_t vramBytes, std::uint32_t preferredWidth, std::uint32_t preferredHeight,
                            VgaRegisters& vga, DeviceLock& vgaLock)

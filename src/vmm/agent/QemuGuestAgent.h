@@ -76,6 +76,10 @@ public:
     // power button does (GNOME suspends by default). False when the agent
     // does not answer; no reply is expected otherwise (the guest goes down).
     bool RequestShutdown();
+    // One raw JSON command (control pipe "agent", for tests and diagnostics:
+    // guest-exec, guest-exec-status...), after a resynchronization; its
+    // reply line, or nullopt if the agent does not answer within `timeout`.
+    std::optional<std::string> RawCommand(const std::string& json, std::chrono::milliseconds timeout);
 
 private:
     void Worker();

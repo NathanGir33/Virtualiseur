@@ -86,7 +86,9 @@ struct VmConfig {
     Firmware firmware = Firmware::Uefi;
     bool rtcLocal = false;
     bool hyperv = true; // Hyper-V enlightenments (--hyperv).
-    bool hpet = false;  // HPET (--hpet), off by default (Windows measured in phase E).
+    // HPET (--hpet): empty = auto (the VM adds one only without the Hyper-V
+    // enlightenments, as measured in phase E), else "on" or "off".
+    std::wstring hpet;
     std::wstring os; // Guest system detected from the ISO ("Debian 13", "Windows 10"), may be empty.
 };
 

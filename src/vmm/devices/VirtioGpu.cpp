@@ -22,6 +22,7 @@ constexpr std::uint32_t kCmdResourceAttachBacking = 0x0106;
 constexpr std::uint32_t kCmdResourceDetachBacking = 0x0107;
 constexpr std::uint32_t kCmdGetCapsetInfo = 0x0108;
 constexpr std::uint32_t kCmdGetCapset = 0x0109;
+constexpr std::uint32_t kCmdGetEdid = 0x010A;
 // 3D commands.
 constexpr std::uint32_t kCmdCtxCreate = 0x0200;
 constexpr std::uint32_t kCmdCtxDestroy = 0x0201;
@@ -39,6 +40,7 @@ constexpr std::uint32_t kRespOkNoData = 0x1100;
 constexpr std::uint32_t kRespOkDisplayInfo = 0x1101;
 constexpr std::uint32_t kRespOkCapsetInfo = 0x1102;
 constexpr std::uint32_t kRespOkCapset = 0x1103;
+constexpr std::uint32_t kRespOkEdid = 0x1104;
 constexpr std::uint32_t kRespErrUnspec = 0x1200;
 constexpr std::uint32_t kRespErrOutOfMemory = 0x1201;
 constexpr std::uint32_t kRespErrInvalidScanoutId = 0x1202;
@@ -295,6 +297,23 @@ void VirtioGpu::ProcessCursorQueue()
     if (any) SignalUsedBuffers(1);
 }
 
+std::uint32_t VirtioGpu::GetEdid(const std::vector<std::uint8_t>& request, std::vector<std::uint8_t>& response) const
+{
+    // virtio_gpu_cmd_get_edid: header, scanout, padding. Response:
+    // header, size, padding, edid[1024].
+    if (Load32(request, kHeaderSize) != 0) return kRespErrInvalidScanoutId; // One output.
+    const std::uint32_t width = displayWidth_.load();
+    const std::uint32_t height = displayHeight_.load();
+    const auto edid = BuildEdid(width, height);
+    if (lastEdidSize_.exchange((static_cast<std::uint64_t>(width) << 32) | height) != ((static_cast<std::uint64_t>(width) << 32) | height)) {
+        VMM_INFO("virtio-gpu: EDID lu par le pilote invité (mode natif %ux%u).", width, height);
+    }
+    response.assign(kHeaderSize + 8 + 1024, 0);
+    Store32(response, kHeaderSize, static_cast<std::uint32_t>(edid.size()));
+    std::memcpy(response.data() + kHeaderSize + 8, edid.data(), edid.size());
+    return kRespOkEdid;
+}
+
 std::size_t VirtioGpu::Execute(const std::vector<std::uint8_t>& request, std::vector<std::uint8_t>& response)
 {
     const auto type = Load32(request, 0);
@@ -314,6 +333,10 @@ std::size_t VirtioGpu::Execute(const std::vector<std::uint8_t>& request, std::ve
         Store32(response, kHeaderSize + 16, 1); // Enabled.
         break;
     }
+    case kCmdGetEdid:
+        result = GetEdid(request, response);
+        length = response.size();
+        break;
     case kCmdResourceCreate2d: result = CreateResource(request); break;
     case kCmdResourceUnref: {
         const auto found = resources_.find(Load32(request, 24));
@@ -675,6 +698,8 @@ std::uint32_t VirtioGpu::Execute3dControl(Command& command)
         Store32(response, kHeaderSize + 12, displayHeight_.load());
         Store32(response, kHeaderSize + 16, 1);
         return kRespOkDisplayInfo;
+
+    case kCmdGetEdid: return GetEdid(request, response);
 
     case kCmdGetCapsetInfo: {
         const auto index = Load32(request, 24);

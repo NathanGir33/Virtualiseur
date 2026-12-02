@@ -266,7 +266,7 @@ void Vm::BuildDevices()
     pit_ = std::make_unique<Pit8254>(deviceLock_, *sink);
     ioBus_.Register(0x40, 4, pit_.get());
     ioBus_.Register(0x61, 1, pit_.get());
-    if (config_.hpet) {
+    if (config_.hpet.value_or(!config_.hyperv)) {
         hpet_ = std::make_unique<Hpet>(*sink);
         mmioBus_.Register(kHpetBase, Hpet::kSize, hpet_.get(), &hpet_->Lock());
         VMM_INFO("HPET : compteur à 100 MHz, 3 comparateurs, en 0x%llx.", static_cast<unsigned long long>(kHpetBase));
@@ -899,6 +899,13 @@ void Vm::Reset()
     RequestStop(VmExit::Reset);
 }
 
+std::string Vm::AgentCommand(const std::string& json)
+{
+    if (!qemuAgent_) return "error: pas de port pour l'agent invité";
+    const auto reply = qemuAgent_->RawCommand(json, std::chrono::seconds(10));
+    return reply ? *reply : "error: l'agent invité ne répond pas";
+}
+
 bool Vm::AcpiShutdown()
 {
     if (state_ == VmState::Paused) Resume();
@@ -1320,6 +1327,8 @@ std::string Vm::Statistics() const
 {
     std::ostringstream text;
     text << "sorties=" << exits_.load() << " io=" << ioExits_.load() << " mmio=" << mmioExits_.load()
+         << " annulees=" << canceledExits_.load() << " eoi=" << eoiExits_.load() << " hlt=" << haltExits_.load()
+         << " msr=" << msrExits_.load() << " cpuid=" << cpuidExits_.load()
          << " irq_ioapic=" << ioApic_->DeliveredCount() << " irq_msi=" << ioApic_->MsiCount()
          << " ticks_pit=" << pit_->TimerInterrupts() << " irq_rtc=" << rtc_->Interrupts();
     if (virtioBlk_ != nullptr) text << " virtio_blk=" << virtioBlk_->CompletedRequests();
@@ -1477,6 +1486,7 @@ void Vm::VcpuThread(std::uint32_t index)
             ++exits_;
             switch (exit.ExitReason) {
             case WHvRunVpExitReasonCanceled:
+                ++canceledExits_;
                 break;
             case WHvRunVpExitReasonX64IoPortAccess:
                 ++ioExits_;
@@ -1487,15 +1497,19 @@ void Vm::VcpuThread(std::uint32_t index)
                 HandleMmioExit(context, exit);
                 break;
             case WHvRunVpExitReasonX64ApicEoi:
+                ++eoiExits_;
                 ioApic_->EndOfInterrupt(exit.ApicEoi.InterruptVector); // Internally locked.
                 break;
             case WHvRunVpExitReasonX64Halt:
+                ++haltExits_;
                 HandleHaltExit(index);
                 break;
             case WHvRunVpExitReasonX64MsrAccess:
+                ++msrExits_;
                 HandleMsrExit(index, exit);
                 break;
             case WHvRunVpExitReasonX64Cpuid:
+                ++cpuidExits_;
                 HandleCpuidExit(index, exit);
                 break;
             case WHvRunVpExitReasonUnrecoverableException:
@@ -1700,7 +1714,15 @@ void Vm::HandleCpuidExit(std::uint32_t index, const WHV_RUN_VP_EXIT_CONTEXT& exi
     const auto features = partition_->SyntheticFeatures();
     if (leaf == 0x40000003) {
         // EDX bit 10: guest crash MSRs (handled here, through the MSR exits).
-        if (partition_->MsrExitsEnabled()) d |= 1u << 10;
+        // EDX bit 5, guest idle state (HV_X64_MSR_GUEST_IDLE, 0x400000F0):
+        // with the MSR exits on, WHP leaves that MSR to us and a read returned
+        // at once makes Windows spin in its idle loop (115 000 exits/s, both
+        // host cores busy). Without it Windows idles with HLT, which WHP
+        // sleeps on by itself.
+        if (partition_->MsrExitsEnabled()) {
+            d |= 1u << 10;
+            d &= ~(1u << 5);
+        }
     } else if (leaf == 0x40000004) {
         // Recommendations. Bit 5, relaxed timing: no watchdog on time that
         // a vCPU lost to the host (CLOCK_WATCHDOG_TIMEOUT, 0x101).

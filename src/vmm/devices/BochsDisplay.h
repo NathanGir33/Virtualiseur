@@ -10,6 +10,11 @@ namespace vmm {
 
 class VgaRegisters;
 
+// EDID 1.4 block (128 bytes) whose only detailed timing, the preferred
+// native mode, is `width` x `height` (640x480 to 4095x4095): the Bochs MMIO
+// BAR for OVMF, and virtio-gpu's GET_EDID for the guest drivers.
+std::array<std::uint8_t, 128> BuildEdid(std::uint32_t width, std::uint32_t height);
+
 // VGA side of the virtio-vga card (UEFI): the Bochs "DISPI" display
 // interface of QEMU's standard VGA, through which OVMF's QemuVideoDxe sets a
 // linear framebuffer mode in the video RAM (BAR 0). Its MMIO BAR (BAR 2,
