@@ -13,7 +13,7 @@
 ; demande confirmation avant d'être remplacée.
 
 #define AppName "Virtualiseur"
-#define AppVersion "0.4.4"
+#define AppVersion "0.5.0"
 #define AppExe "VirtualiseurManager.exe"
 ; Identifiant de l'application : ne jamais le changer, il relie les versions entre elles.
 #define AppGuid "E1D571A7-866A-4604-BA1E-BB4B5E8FC00C"
