@@ -60,6 +60,9 @@ struct VmConfig {
     unsigned diskGiB = 20;
     DiskBus diskBus = DiskBus::Virtio;
     fs::path iso;             // Also written by the running VM when the disc changes.
+    // Second drive (primary master, virtio disk only): virtio-win drivers or
+    // the setup CD of a Windows machine. Fixed for the session.
+    fs::path iso2;
     NetworkMode network = NetworkMode::Nat;
     bool cableConnected = true;      // Network cable plugged in (unplugged from the VM's window: kept).
     std::wstring mac;               // "52:54:00:xx:xx:xx", unique per machine.
@@ -82,7 +85,9 @@ struct VmConfig {
     // New machines: UEFI. A vm.ini without the key: Linux direct (made before UEFI existed).
     Firmware firmware = Firmware::Uefi;
     bool rtcLocal = false;
-    std::wstring os; // Guest system detected from the ISO name ("Debian 13"), may be empty.
+    bool hyperv = true; // Hyper-V enlightenments (--hyperv).
+    bool hpet = false;  // HPET (--hpet), off by default (Windows measured in phase E).
+    std::wstring os; // Guest system detected from the ISO ("Debian 13", "Windows 10"), may be empty.
 };
 
 // A guest agent, as the VM reports it in its "status" reply (state of its
@@ -139,7 +144,9 @@ void CopyVarsStore(const fs::path& from, const fs::path& to);
 bool RemoveVarsStore(const VmEntry& vm, std::wstring& message);
 const wchar_t* FirmwareText(Firmware firmware);
 
-// "Debian 13" from "debian-13.7.0-amd64-netinst.iso"; empty if unknown.
+// "Debian 13" from "debian-13.7.0-amd64-netinst.iso", "Windows 10" from
+// "Win10_22H2_French_x64v1.iso"; "Windows" for an ISO named otherwise whose
+// volume label is Microsoft's ("CCCOMA_X64FRE_FR-FR_DV9"); empty if unknown.
 std::wstring DetectOsFromIso(const fs::path& iso);
 
 // Network helpers.

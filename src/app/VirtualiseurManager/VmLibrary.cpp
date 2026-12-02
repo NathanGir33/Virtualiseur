@@ -5,6 +5,7 @@
 
 #include "DiskLayer.h"
 #include "DiskSnapshots.h"
+#include "Iso9660Image.h"
 #include "VmSettingsFile.h"
 #include "MachineArchive.h"
 #include "VirtualDisk.h"
@@ -131,6 +132,7 @@ std::optional<VmEntry> LoadEntry(const fs::path& directory)
         c.diskGiB = (std::max)(1u, IniNumber(file, L"disk_gib", 20));
         c.diskBus = IniRead(file, L"disk_bus", L"virtio") == L"ide" ? DiskBus::Ide : DiskBus::Virtio;
         c.iso = IniRead(file, L"iso");
+        c.iso2 = IniRead(file, L"iso2");
         c.cableConnected = IniFlag(file, L"cable", true);
         c.network = ParseNetworkMode(IniRead(file, L"network", L"nat"));
         c.mac = IniRead(file, L"mac");
@@ -159,6 +161,8 @@ std::optional<VmEntry> LoadEntry(const fs::path& directory)
         const auto boot = IniRead(file, L"boot", L"auto");
         c.boot = boot == L"cdrom" ? BootOrder::Cdrom : boot == L"disk" ? BootOrder::Disk : BootOrder::Auto;
         c.rtcLocal = IniRead(file, L"rtc", L"utc") == L"local";
+        c.hyperv = IniFlag(file, L"hyperv", true);
+        c.hpet = IniFlag(file, L"hpet", false);
         c.firmware = IniRead(file, L"firmware", L"linux") == L"uefi" ? Firmware::Uefi : Firmware::LinuxDirect;
         c.os = IniRead(file, L"os");
         if (c.os.empty()) c.os = DetectOsFromIso(c.iso);
@@ -397,6 +401,7 @@ void SaveConfig(const VmEntry& entry)
     put(L"disk_gib", std::to_wstring(c.diskGiB));
     put(L"disk_bus", c.diskBus == DiskBus::Ide ? L"ide" : L"virtio");
     put(L"iso", c.iso.wstring());
+    put(L"iso2", c.iso2.wstring());
     put(L"network", NetworkModeKey(c.network));
     put(L"cable", c.cableConnected ? L"on" : L"off");
     put(L"mac", c.mac);
@@ -420,6 +425,8 @@ void SaveConfig(const VmEntry& entry)
     put(L"preseed", c.preseed.wstring());
     put(L"boot", c.boot == BootOrder::Cdrom ? L"cdrom" : c.boot == BootOrder::Disk ? L"disk" : L"auto");
     put(L"rtc", c.rtcLocal ? L"local" : L"utc");
+    put(L"hyperv", c.hyperv ? L"on" : L"off");
+    put(L"hpet", c.hpet ? L"on" : L"off");
     put(L"firmware", c.firmware == Firmware::Uefi ? L"uefi" : L"linux");
     put(L"uuid", c.uuid);
     put(L"clone_of", c.cloneOf.wstring());
@@ -460,6 +467,13 @@ std::wstring DetectOsFromIso(const fs::path& iso)
 {
     if (iso.empty()) return {};
     const auto name = Lower(iso.filename().wstring());
+    // Windows: Microsoft names its ISOs "Win10_22H2_French_x64v1.iso".
+    for (const auto* key : {L"win11", L"windows11", L"windows_11", L"windows 11", L"windows-11"}) {
+        if (name.find(key) != std::wstring::npos) return L"Windows 11";
+    }
+    for (const auto* key : {L"win10", L"windows10", L"windows_10", L"windows 10", L"windows-10"}) {
+        if (name.find(key) != std::wstring::npos) return L"Windows 10";
+    }
     struct Known {
         const wchar_t* key;
         const wchar_t* display;
@@ -499,6 +513,14 @@ std::wstring DetectOsFromIso(const fs::path& iso)
         while (!version.empty() && version.back() == L'.') version.pop_back();
         if (!version.empty() && version.size() <= 8) result += L" " + version;
         return result;
+    }
+    // Otherwise named ("Windows.iso" from the Media Creation Tool): Microsoft's
+    // volume labels read "CCCOMA_X64FRE_FR-FR_DV9", "CPBA_X64FRE_â€¦".
+    try {
+        const virtualiseur::whp::Iso9660Image image(iso);
+        const auto& label = image.VolumeLabel();
+        if (label.find("_X64FRE") != std::string::npos || label.find("_X64FREE") != std::string::npos) return L"Windows";
+    } catch (const std::exception&) {
     }
     return {};
 }
@@ -626,6 +648,8 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
                     L" --installer " + (c.graphicalInstaller ? L"gtk" : L"text") +
                     L" --guest-tools " + (c.guestTools ? L"on" : L"off") +
                     L" --rtc " + (c.rtcLocal ? L"local" : L"utc") +
+                    L" --hyperv " + (c.hyperv ? L"on" : L"off") +
+                    L" --hpet " + (c.hpet ? L"on" : L"off") +
                     L" --firmware " + (c.firmware == Firmware::Uefi ? L"uefi" : L"linux") +
                     L" --serial-log " + QuoteArgument((vm.directory / L"serial.log").wstring()) +
                     L" --log " + QuoteArgument((vm.directory / L"vmm.log").wstring());
@@ -649,6 +673,16 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
             arguments += L" --share " + QuoteArgument(share.tag + L"=" + share.path.wstring() + (share.readOnly ? L",ro" : L""));
         }
         if (!c.iso.empty()) arguments += L" --iso " + QuoteArgument(c.iso.wstring());
+        if (!c.iso2.empty() && c.diskBus == DiskBus::Virtio) {
+            if (PathExists(c.iso2)) arguments += L" --iso2 " + QuoteArgument(c.iso2.wstring());
+            else warning += L" Second lecteur vide (image introuvable : " + c.iso2.wstring() + L").";
+        }
+        // Windows setup: "Press any key to boot from CD or DVD", answered by
+        // the VM while the disk has no system yet (first start, or boot from CD asked).
+        if (c.os.rfind(L"Windows", 0) == 0 && c.firmware == Firmware::Uefi && !c.iso.empty() &&
+            (!PathExists(c.disk) || c.boot == BootOrder::Cdrom)) {
+            arguments += L" --cd-boot-key";
+        }
         if (c.boot == BootOrder::Cdrom) arguments += L" --boot cdrom";
         else if (c.boot == BootOrder::Disk) arguments += L" --boot disk";
         if (!c.preseed.empty() && PathExists(c.preseed)) arguments += L" --preseed " + QuoteArgument(c.preseed.wstring());
@@ -1072,6 +1106,7 @@ bool ImportVm(const fs::path& archive, const std::wstring& name, const fs::path&
         c.cloneOf.clear();
         // Host paths from the exporting computer that do not exist here.
         if (!c.iso.empty() && !PathExists(c.iso)) c.iso.clear();
+        if (!c.iso2.empty() && !PathExists(c.iso2)) c.iso2.clear();
         if (!c.preseed.empty() && !PathExists(c.preseed)) c.preseed.clear();
         for (auto& share : c.shares) {
             if (!share.path.empty() && !PathExists(share.path)) share = {};

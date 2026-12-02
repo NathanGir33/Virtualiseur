@@ -227,16 +227,7 @@ Iso9660Image::Entry Iso9660Image::FindInDirectory(
     const Entry& directory,
     const std::string& component) const
 {
-    if (directory.sizeBytes > 64 * 1024 * 1024) {
-        throw std::runtime_error("Répertoire ISO anormalement volumineux.");
-    }
-    const auto offset = static_cast<std::uint64_t>(directory.extentLba) * kLogicalBlockSize;
-    if (offset > imageSizeBytes_ || directory.sizeBytes > imageSizeBytes_ - offset) {
-        throw std::runtime_error("Répertoire ISO hors limites.");
-    }
-
-    std::vector<std::uint8_t> data(directory.sizeBytes);
-    if (!data.empty()) ReadAt(offset, data.data(), data.size());
+    const auto data = ReadDirectory(directory);
     std::size_t position = 0;
     while (position < data.size()) {
         const auto recordLength = data[position];
@@ -268,6 +259,62 @@ Iso9660Image::Entry Iso9660Image::FindInDirectory(
         position += recordLength;
     }
     throw std::runtime_error("Fichier introuvable dans l'ISO: " + component);
+}
+
+std::vector<std::uint8_t> Iso9660Image::ReadDirectory(const Entry& directory) const
+{
+    if (directory.sizeBytes > 64 * 1024 * 1024) {
+        throw std::runtime_error("Répertoire ISO anormalement volumineux.");
+    }
+    const auto offset = static_cast<std::uint64_t>(directory.extentLba) * kLogicalBlockSize;
+    if (offset > imageSizeBytes_ || directory.sizeBytes > imageSizeBytes_ - offset) {
+        throw std::runtime_error("Répertoire ISO hors limites.");
+    }
+    std::vector<std::uint8_t> data(directory.sizeBytes);
+    if (!data.empty()) ReadAt(offset, data.data(), data.size());
+    return data;
+}
+
+std::vector<Iso9660Image::DirectoryItem> Iso9660Image::ListDirectory(const std::string& isoRelativePath) const
+{
+    const bool root = isoRelativePath.find_first_not_of("/\\") == std::string::npos;
+    const auto directory = root ? rootDirectory_ : FindEntry(isoRelativePath);
+    if ((directory.flags & kDirectoryFlag) == 0) {
+        throw std::invalid_argument("Le chemin ISO demandé n'est pas un répertoire.");
+    }
+    const auto data = ReadDirectory(directory);
+    std::vector<DirectoryItem> items;
+    std::size_t position = 0;
+    while (position < data.size()) {
+        const auto recordLength = data[position];
+        if (recordLength == 0) {
+            position = ((position / kLogicalBlockSize) + 1) * kLogicalBlockSize;
+            continue;
+        }
+        if (recordLength > data.size() - position) {
+            throw std::runtime_error("Enregistrement de répertoire ISO tronqué.");
+        }
+        const auto* record = data.data() + position;
+        const auto nameLength = record[32];
+        if (recordLength < 33 + nameLength) {
+            throw std::runtime_error("Nom de fichier ISO tronqué.");
+        }
+        if (!(nameLength == 1 && (record[33] == 0 || record[33] == 1))) {
+            const auto entry = ParseDirectoryRecord(record, recordLength);
+            DirectoryItem item;
+            item.name = RockRidgeName(record, recordLength);
+            if (item.name.empty()) {
+                item.name.assign(reinterpret_cast<const char*>(record + 33), nameLength);
+                if (const auto version = item.name.find(';'); version != std::string::npos) item.name.resize(version);
+                if (!item.name.empty() && item.name.back() == '.') item.name.pop_back();
+            }
+            item.sizeBytes = entry.sizeBytes;
+            item.directory = (entry.flags & kDirectoryFlag) != 0;
+            items.push_back(std::move(item));
+        }
+        position += recordLength;
+    }
+    return items;
 }
 
 void Iso9660Image::ReadAt(std::uint64_t offset, void* destination, std::size_t size) const

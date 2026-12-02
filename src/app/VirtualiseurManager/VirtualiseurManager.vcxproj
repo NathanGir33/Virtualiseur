@@ -55,7 +55,10 @@
     <ClCompile Include="Ui.cpp" />
     <ClCompile Include="UpdateCheck.cpp" />
     <ClCompile Include="Dialogs.cpp" />
+    <ClCompile Include="WindowsSetup.cpp" />
     <ClCompile Include="..\..\backend\whp\DiskLayer.cpp" />
+    <ClCompile Include="..\..\backend\whp\Iso9660Image.cpp" />
+    <ClCompile Include="..\..\backend\whp\IsoBuilder.cpp" />
     <ClCompile Include="..\..\backend\whp\DiskSnapshots.cpp" />
     <ClCompile Include="..\..\backend\whp\VmSettingsFile.cpp" />
     <ClCompile Include="..\..\backend\whp\VirtualDisk.cpp" />
@@ -66,6 +69,7 @@
     <ClInclude Include="Ui.h" />
     <ClInclude Include="UpdateCheck.h" />
     <ClInclude Include="Dialogs.h" />
+    <ClInclude Include="WindowsSetup.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="VirtualiseurManager.rc" />

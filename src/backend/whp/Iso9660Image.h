@@ -32,6 +32,14 @@ public:
         const std::filesystem::path& destinationPath) const;
     std::vector<std::uint8_t> ReadWholeFile(const std::string& isoRelativePath) const;
 
+    struct DirectoryItem {
+        std::string name; // Rock Ridge name if any, else the ISO 9660 one without ";1".
+        std::uint32_t sizeBytes = 0;
+        bool directory = false;
+    };
+    // Entries of a directory ("" for the root), without "." and "..".
+    std::vector<DirectoryItem> ListDirectory(const std::string& isoRelativePath) const;
+
 private:
     struct Entry {
         std::uint32_t extentLba = 0;
@@ -41,6 +49,7 @@ private:
 
     Entry FindEntry(const std::string& isoRelativePath) const;
     Entry FindInDirectory(const Entry& directory, const std::string& component) const;
+    std::vector<std::uint8_t> ReadDirectory(const Entry& directory) const;
     void ReadAt(std::uint64_t offset, void* destination, std::size_t size) const;
     static Entry ParseDirectoryRecord(const std::uint8_t* record, std::size_t available);
     // Rock Ridge alternate name (NM entries of the System Use area), empty if none.
