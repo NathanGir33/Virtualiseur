@@ -86,20 +86,40 @@ private:
 };
 
 // MC146818 real-time clock and CMOS RAM. Time comes from the host local clock.
+// MC146818 RTC and CMOS. Interrupts on IRQ 8, as Windows uses them (its
+// clock tick when no better timer is offered): periodic (register A rate,
+// PIE), update ended once a second (UIE) and alarm (AIE). Register C holds
+// the flags; the IRQ line stays raised until the guest reads it, as on the
+// real chip (one edge per acknowledged interrupt).
 class CmosRtc final : public IoDevice {
 public:
     // Linux guests expect the hardware clock in UTC; Windows guests in local time.
-    CmosRtc(std::uint64_t ramBytes, bool localTime);
+    CmosRtc(std::uint64_t ramBytes, bool localTime, DeviceLock& lock, InterruptSink& sink);
+    ~CmosRtc() override;
+    CmosRtc(const CmosRtc&) = delete;
+    CmosRtc& operator=(const CmosRtc&) = delete;
     std::uint32_t IoRead(std::uint16_t port, std::uint8_t size) override;
     void IoWrite(std::uint16_t port, std::uint8_t size, std::uint32_t value) override;
+    std::uint64_t Interrupts() const noexcept { return irqCount_; }
 
 private:
+    using Clock = std::chrono::steady_clock;
     std::uint8_t ReadData();
     std::uint8_t Encode(unsigned value) const noexcept;
+    // Lock held: sets a register C flag, raises IRQ 8 if it is enabled.
+    void Raise(std::uint8_t flag);
+    bool AlarmMatches() const;
+    void TimerThread(std::stop_token stop);
 
     std::array<std::uint8_t, 128> registers_{};
     std::uint8_t index_ = 0;
     bool localTime_ = false;
+    DeviceLock& lock_;
+    InterruptSink& sink_;
+    bool lineHigh_ = false;
+    std::atomic_uint64_t irqCount_ = 0;
+    HANDLE wake_ = nullptr; // Register A or B changed.
+    std::jthread thread_;
 };
 
 // 16550A UART with FIFO, loopback and proper THRE/RDA interrupt semantics.

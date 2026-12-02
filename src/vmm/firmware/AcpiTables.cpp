@@ -348,9 +348,9 @@ Bytes BuildFadt()
     Put8(table, 128, 0x06);
     Put8(table, 131, 0); // FADT minor version (5.0).
     // X_FIRMWARE_CTRL stays 0: FIRMWARE_CTRL holds the FACS (only one may be set).
-    io(148, 32, 0, AcpiPm::kPm1EventBlock);   // X_PM1a_EVT_BLK
-    io(172, 16, 0, AcpiPm::kPm1ControlBlock); // X_PM1a_CNT_BLK
-    io(208, 32, 0, AcpiPm::kPmTimerBlock);    // X_PM_TMR_BLK
+    io(148, 32, 2, AcpiPm::kPm1EventBlock);   // X_PM1a_EVT_BLK: two 16-bit registers (status, enable).
+    io(172, 16, 2, AcpiPm::kPm1ControlBlock); // X_PM1a_CNT_BLK: 16 bits.
+    io(208, 32, 3, AcpiPm::kPmTimerBlock);    // X_PM_TMR_BLK: 32 bits (TMR_VAL_EXT).
     return table;
 }
 

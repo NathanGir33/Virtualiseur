@@ -39,7 +39,10 @@ public:
     void SetLock(DeviceLock& lock) noexcept { lock_ = &lock; }
 
     void AttachDisk(std::uint32_t channel, virtualiseur::whp::VirtualDisk* disk);
-    void AttachCdrom(std::uint32_t channel, virtualiseur::whp::Iso9660Image* image);
+    // `main`: the drive the host changes discs in (eject, insert, lock state
+    // below). A second drive (virtio-win drivers on the primary channel)
+    // keeps its disc for the whole session.
+    void AttachCdrom(std::uint32_t channel, virtualiseur::whp::Iso9660Image* image, bool main = true);
     bool CdromEjected() const noexcept;
     bool HasCdrom() const noexcept;
     // The guest has locked the disc in the drive (Linux does it while the
@@ -171,6 +174,7 @@ private:
     const GuestMemory& memory_;
     InterruptSink& sink_;
     std::array<Channel, 2> channels_{};
+    std::size_t mainCdrom_ = 1; // AttachCdrom(..., main = true).
 };
 
 } // namespace vmm

@@ -95,8 +95,10 @@ Iso9660Image::Iso9660Image(const std::filesystem::path& imagePath)
     for (std::uint64_t index = 0; index < 64; ++index) {
         ReadAt((kFirstVolumeDescriptorLba + index) * kLogicalBlockSize,
                descriptor.data(), descriptor.size());
+        // Version 1 for the primary descriptor; a supplementary one may be an
+        // ISO 9660:1999 enhanced descriptor, version 2 (virtio-win's ISO).
         if (descriptor[1] != 'C' || descriptor[2] != 'D' || descriptor[3] != '0' ||
-            descriptor[4] != '0' || descriptor[5] != '1' || descriptor[6] != 1) {
+            descriptor[4] != '0' || descriptor[5] != '1' || (descriptor[0] == 1 && descriptor[6] != 1)) {
             throw std::runtime_error("Descripteur ISO 9660 invalide.");
         }
         if (descriptor[0] == 1) {

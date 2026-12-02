@@ -122,7 +122,7 @@ libslirp (BSD-3-Clause) et ses dépendances (glib : LGPL-2.1+) sont restaurées 
 
 ## Limites connues
 
-- Invités **Linux** testés seulement ; Windows invité n'a pas encore été essayé sur le firmware UEFI (pas de Secure Boot ni de TPM, donc pas de Windows 11 tel quel). En mode **Linux direct**, un système installé doit avoir son noyau et son initrd sur ext2/3/4 (`grub.cfg` ou entrées BLS) ; en UEFI, c'est le chargeur de la distribution qui lit `/boot` (Btrfs compris).
+- **Windows 10** s'installe en UEFI (en ligne de commande pour l'instant, le profil du gestionnaire suit), avec les pilotes virtio-win ; pas de Secure Boot ni de TPM, donc pas de Windows 11 tel quel. Sous Windows, `viogpudo` ne suit pas seul la taille de la fenêtre : la taille demandée apparaît comme mode dans les Paramètres d'affichage. Pas de son ni de dossiers partagés pour Windows. En mode **Linux direct**, un système installé doit avoir son noyau et son initrd sur ext2/3/4 (`grub.cfg` ou entrées BLS) ; en UEFI, c'est le chargeur de la distribution qui lit `/boot` (Btrfs compris).
 - Bureau live (Ubuntu, Fedora…) : prévoir **4 Gio** de mémoire. Le système live tourne entièrement en RAM et lit tout depuis l'ISO ; avec 2 Gio, la session d'Ubuntu n'arrive pas. Une fois installé sur le disque virtio, le système est bien plus rapide.
 - En UEFI, le mode VGA de démarrage n'est affiché qu'en 32 bits par pixel (celui d'OVMF et de Linux). Au démarrage, OVMF supprime les entrées de démarrage dont le chargeur est introuvable sur le disque (comme sous QEMU).
 - Instantanés du disque seulement, sans la mémoire ; restaurer ou supprimer un instantané demande d'éteindre la machine.
@@ -134,7 +134,7 @@ libslirp (BSD-3-Clause) et ses dépendances (glib : LGPL-2.1+) sont restaurées 
 
 1. Valider le NAT libslirp sur plusieurs versions de Windows (téléchargements apt, mises à jour).
 2. EDID virtio-gpu (liste de résolutions et nom d'écran dans l'invité).
-3. Invités Windows sur le firmware UEFI (pilotes virtio, TPM et Secure Boot pour Windows 11).
+3. Invités Windows : Windows 10 fait (phases A à C) ; gestionnaire et installation automatique (phase D), mesures (phase E), puis TPM et Secure Boot pour Windows 11.
 4. Signature et installateur pour une distribution grand public.
 
 Pistes : Vulkan avec Venus pour la 3D ; `VIRTIO_RING_F_EVENT_IDX` (moins de notifications sous charge) ; reporter dans `vm.ini` l'ISO et le câble changés à chaud. WHP ne permet pas de donner le GPU à la VM (GPU-P et DDA sont réservés à Hyper-V).

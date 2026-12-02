@@ -35,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 #include <stdexcept>
 
 namespace vmm {
@@ -210,6 +211,15 @@ Vm::Vm(const VmConfig& config, SerialOutput serialOutput)
         }
     }
 
+    if (!config_.iso2.empty()) {
+        std::error_code error;
+        if (std::filesystem::exists(config_.iso2, error)) {
+            iso2_ = std::make_unique<virtualiseur::whp::Iso9660Image>(config_.iso2);
+        } else {
+            VMM_WARN("Second lecteur CD : image %s introuvable, lecteur absent.", PathUtf8(config_.iso2).c_str());
+        }
+    }
+
     BuildDevices();
     LoadBootImage();
 }
@@ -262,11 +272,33 @@ void Vm::BuildDevices()
         VMM_INFO("HPET : compteur à 100 MHz, 3 comparateurs, en 0x%llx.", static_cast<unsigned long long>(kHpetBase));
     }
 
-    rtc_ = std::make_unique<CmosRtc>(config_.memoryMiB * 1024 * 1024, config_.rtcLocalTime);
+    rtc_ = std::make_unique<CmosRtc>(config_.memoryMiB * 1024 * 1024, config_.rtcLocalTime, deviceLock_, *sink);
     ioBus_.Register(0x70, 2, rtc_.get());
 
     uart_ = std::make_unique<Uart16550>(*sink, 4, [this](std::uint8_t value) {
         if (serialOutput_) serialOutput_(value);
+        if (!config_.cdBootKey) return;
+        // OVMF announces each boot option on the serial port:
+        // BdsDxe: starting Boot0001 "UEFI ... DVD-ROM ..." from ...
+        if (value != '\n') {
+            if (firmwareLine_.size() < 512) firmwareLine_.push_back(static_cast<char>(value));
+            return;
+        }
+        const bool cdBoot = firmwareLine_.find("BdsDxe: starting") != std::string::npos &&
+                            firmwareLine_.find("DVD-ROM") != std::string::npos;
+        firmwareLine_.clear();
+        if (!cdBoot) return;
+        config_.cdBootKey = false; // Once: the reboots that follow (CurrentConfig) start from the disk.
+        VMM_INFO("Démarrage sur le CD : Espace pressée toutes les 500 ms pendant 5 s (« Press any key to boot from CD »).");
+        cdBootKeys_ = std::jthread([this](std::stop_token stop) {
+            for (int press = 0; press < 10 && !stop.stop_requested(); ++press) {
+                for (int step = 0; step < 10 && !stop.stop_requested(); ++step) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                KeyboardScanCode(0x39);
+                KeyboardScanCode(0xB9);
+            }
+        });
     });
     ioBus_.Register(0x3F8, 8, uart_.get());
 
@@ -310,6 +342,14 @@ void Vm::BuildDevices()
     // The CD-ROM drive is always there, empty or not, so a disc can be
     // inserted while the VM runs.
     ide_->AttachCdrom(kCdromChannel, iso_.get());
+    if (iso2_) {
+        if (disk_ && config_.diskBus == DiskBus::Ide) {
+            VMM_WARN("Second lecteur CD ignoré : le disque IDE occupe le canal primaire.");
+        } else {
+            ide_->AttachCdrom(0, iso2_.get(), false); // Primary master; the host changes discs in the other.
+            VMM_INFO("Second lecteur CD (maître primaire) : %s.", PathUtf8(config_.iso2.filename()).c_str());
+        }
+    }
     if (config_.firmware == Firmware::Uefi) ide_->SetEmptyChannelReadsZero(true);
 
     if (config_.firmware == Firmware::Uefi) {
@@ -759,6 +799,65 @@ void Vm::RequestStop(VmExit reason)
     if (partition_) CancelAll();
 }
 
+std::string Vm::DebugState()
+{
+    const bool wasRunning = state_ == VmState::Running;
+    if (wasRunning) Pause();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100)); // The vCPUs leave WHvRunVirtualProcessor.
+    std::ostringstream out;
+    out << std::hex;
+    for (std::uint32_t vp = 0; vp < config_.cpus; ++vp) {
+        const WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRflags, WHvX64RegisterCr8,
+                                           WHvRegisterInterruptState, WHvX64RegisterCs, WHvRegisterPendingInterruption};
+        WHV_REGISTER_VALUE values[6]{};
+        if (FAILED(WHvGetVirtualProcessorRegisters(partition_->Handle(), vp, names, 6, values))) {
+            out << "vCPU " << vp << " : registres illisibles\n";
+            continue;
+        }
+        const auto rip = values[0].Reg64;
+        out << "vCPU " << vp << " : RIP=" << rip << " CS=" << values[4].Segment.Selector << " RFLAGS=" << values[1].Reg64
+            << " IF=" << ((values[1].Reg64 >> 9) & 1) << " CR8=" << values[2].Reg64
+            << " ombre=" << values[3].InterruptState.InterruptShadow
+            << " en_attente=" << values[5].PendingInterruption.InterruptionPending;
+        WHV_TRANSLATE_GVA_RESULT translation{};
+        WHV_GUEST_PHYSICAL_ADDRESS gpa = 0;
+        if (SUCCEEDED(WHvTranslateGva(partition_->Handle(), vp, rip, WHvTranslateGvaFlagValidateRead, &translation, &gpa)) &&
+            translation.ResultCode == WHvTranslateGvaResultSuccess) {
+            if (const auto* code = static_cast<const std::uint8_t*>(memory_->Pointer(gpa, 16))) {
+                out << " code=";
+                for (int index = 0; index < 16; ++index) out << (code[index] < 16 ? "0" : "") << static_cast<unsigned>(code[index]);
+            }
+        }
+        // Local APIC page (xAPIC layout).
+        std::array<std::uint8_t, 4096> apic{};
+        UINT32 written = 0;
+        if (SUCCEEDED(WHvGetVirtualProcessorInterruptControllerState2(partition_->Handle(), vp, apic.data(),
+                                                                      static_cast<UINT32>(apic.size()), &written))) {
+            const auto reg = [&apic](std::size_t offset) {
+                std::uint32_t value = 0;
+                std::memcpy(&value, apic.data() + offset, 4);
+                return value;
+            };
+            const auto highest = [&](std::size_t base) {
+                for (int word = 7; word >= 0; --word) {
+                    const auto bits = reg(base + 0x10 * static_cast<std::size_t>(word));
+                    for (int bit = 31; bit >= 0; --bit) {
+                        if ((bits >> bit) & 1) return word * 32 + bit;
+                    }
+                }
+                return -1;
+            };
+            out << "\n   APIC : id=" << (reg(0x20) >> 24) << " SVR=" << reg(0xF0) << " TPR=" << reg(0x80)
+                << " LVT_timer=" << reg(0x320) << " initial=" << reg(0x380) << " courant=" << reg(0x390)
+                << " diviseur=" << reg(0x3E0) << " IRR_max=" << highest(0x200) << " ISR_max=" << highest(0x100)
+                << " LINT0=" << reg(0x350) << " ESR=" << reg(0x280);
+        }
+        out << "\n";
+    }
+    if (wasRunning) Resume();
+    return out.str();
+}
+
 void Vm::Pause()
 {
     if (state_ != VmState::Running) return;
@@ -916,7 +1015,9 @@ std::uint32_t Vm::TakeLiveSnapshot(const std::wstring& name, std::string& state,
     // 1. Freeze, with no disk lock held: the guest syncs its dirty data to
     //    the disk while freezing, so its I/O must keep flowing meanwhile.
     QemuGuestAgent::FreezeResult freeze;
-    if (qemuAgent_) freeze = qemuAgent_->Freeze(std::chrono::seconds(4));
+    // 12 s: Windows (VSS) takes 3 to 5 s to freeze, more the first time;
+    // Linux answers at once. The guest keeps running meanwhile.
+    if (qemuAgent_) freeze = qemuAgent_->Freeze(std::chrono::seconds(12));
     else freeze.reason = "pas de canal qemu-guest-agent";
 
     // 2. Thaw owed as soon as the freeze was sent, whatever happens below.
@@ -1069,6 +1170,52 @@ void Vm::FramebufferDirtyRows(DirtyRows& rows) const
     vram_->DirtyRows(mode.offset, mode.stride, mode.height, rows); // Only pitch x height.
 }
 
+std::string Vm::PressKeys(const std::string& sequence)
+{
+    // Scan code set 1: make code (break = make | 0x80), 0x100 = E0 prefix.
+    static const std::unordered_map<std::string, int> keys = {
+        {"esc", 0x01}, {"1", 0x02}, {"2", 0x03}, {"3", 0x04}, {"4", 0x05}, {"5", 0x06}, {"6", 0x07}, {"7", 0x08},
+        {"8", 0x09}, {"9", 0x0A}, {"0", 0x0B}, {"minus", 0x0C}, {"equal", 0x0D}, {"backspace", 0x0E}, {"tab", 0x0F},
+        {"q", 0x10}, {"w", 0x11}, {"e", 0x12}, {"r", 0x13}, {"t", 0x14}, {"y", 0x15}, {"u", 0x16}, {"i", 0x17},
+        {"o", 0x18}, {"p", 0x19}, {"enter", 0x1C}, {"ctrl", 0x1D}, {"a", 0x1E}, {"s", 0x1F}, {"d", 0x20}, {"f", 0x21},
+        {"g", 0x22}, {"h", 0x23}, {"j", 0x24}, {"k", 0x25}, {"l", 0x26}, {"semicolon", 0x27}, {"quote", 0x28},
+        {"shift", 0x2A}, {"z", 0x2C}, {"x", 0x2D}, {"c", 0x2E}, {"v", 0x2F}, {"b", 0x30}, {"n", 0x31}, {"m", 0x32},
+        {"comma", 0x33}, {"period", 0x34}, {"slash", 0x35}, {"alt", 0x38}, {"space", 0x39}, {"f1", 0x3B},
+        {"f2", 0x3C}, {"f3", 0x3D}, {"f4", 0x3E}, {"f5", 0x3F}, {"f6", 0x40}, {"f7", 0x41}, {"f8", 0x42}, {"f9", 0x43},
+        {"f10", 0x44}, {"f11", 0x57}, {"f12", 0x58}, {"home", 0x147}, {"up", 0x148}, {"pgup", 0x149}, {"left", 0x14B},
+        {"right", 0x14D}, {"end", 0x14F}, {"down", 0x150}, {"pgdn", 0x151}, {"insert", 0x152}, {"delete", 0x153},
+        {"win", 0x15B}, {"menu", 0x15D}};
+    const auto send = [this](std::uint16_t key, bool release) {
+        if ((key & 0x100) != 0) KeyboardScanCode(0xE0);
+        KeyboardScanCode(static_cast<std::uint8_t>((key & 0xFF) | (release ? 0x80 : 0)));
+    };
+    std::istringstream input(sequence);
+    std::string token;
+    while (input >> token) {
+        if (token.rfind("wait", 0) == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoul(token.c_str() + 4, nullptr, 10)));
+            continue;
+        }
+        // "alt+n", "shift+tab", "ctrl+alt+delete": modifiers held, key pressed.
+        std::vector<std::uint16_t> chord;
+        std::size_t start = 0;
+        while (start <= token.size()) {
+            const auto end = token.find('+', start);
+            const auto name = token.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            const auto found = keys.find(name);
+            if (found == keys.end()) return token;
+            chord.push_back(static_cast<std::uint16_t>(found->second));
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        for (const auto key : chord) send(key, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        for (auto key = chord.rbegin(); key != chord.rend(); ++key) send(*key, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    return {};
+}
+
 void Vm::KeyboardScanCode(std::uint8_t code)
 {
     const DeviceGuard guard(deviceLock_);
@@ -1174,7 +1321,7 @@ std::string Vm::Statistics() const
     std::ostringstream text;
     text << "sorties=" << exits_.load() << " io=" << ioExits_.load() << " mmio=" << mmioExits_.load()
          << " irq_ioapic=" << ioApic_->DeliveredCount() << " irq_msi=" << ioApic_->MsiCount()
-         << " ticks_pit=" << pit_->TimerInterrupts();
+         << " ticks_pit=" << pit_->TimerInterrupts() << " irq_rtc=" << rtc_->Interrupts();
     if (virtioBlk_ != nullptr) text << " virtio_blk=" << virtioBlk_->CompletedRequests();
     if (virtioRng_ != nullptr) text << " rng_octets=" << virtioRng_->BytesProvided();
     if (virtioGpu_ != nullptr) {

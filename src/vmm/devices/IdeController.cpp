@@ -181,9 +181,10 @@ void IdeController::AttachDisk(std::uint32_t channel, virtualiseur::whp::Virtual
     target.status = kReady;
 }
 
-void IdeController::AttachCdrom(std::uint32_t channel, virtualiseur::whp::Iso9660Image* image)
+void IdeController::AttachCdrom(std::uint32_t channel, virtualiseur::whp::Iso9660Image* image, bool main)
 {
     auto& target = channels_[channel];
+    if (main) mainCdrom_ = channel;
     target.kind = Kind::Cdrom;
     target.iso = image;
     target.ejected = image == nullptr;
@@ -194,18 +195,14 @@ void IdeController::AttachCdrom(std::uint32_t channel, virtualiseur::whp::Iso966
 
 bool IdeController::CdromEjected() const noexcept
 {
-    for (const auto& channel : channels_) {
-        if (channel.kind == Kind::Cdrom) return channel.ejected;
-    }
-    return true;
+    const auto& channel = channels_[mainCdrom_];
+    return channel.kind != Kind::Cdrom || channel.ejected;
 }
 
 bool IdeController::CdromLocked() const noexcept
 {
-    for (const auto& channel : channels_) {
-        if (channel.kind == Kind::Cdrom) return channel.locked && !channel.ejected;
-    }
-    return false;
+    const auto& channel = channels_[mainCdrom_];
+    return channel.kind == Kind::Cdrom && channel.locked && !channel.ejected;
 }
 
 bool IdeController::HasCdrom() const noexcept
@@ -216,7 +213,7 @@ bool IdeController::HasCdrom() const noexcept
 void IdeController::ChangeCdromMedia(virtualiseur::whp::Iso9660Image* image)
 {
     for (auto& channel : channels_) {
-        if (channel.kind != Kind::Cdrom) continue;
+        if (channel.kind != Kind::Cdrom || &channel != &channels_[mainCdrom_]) continue;
         // The old image may go away once this returns.
         const bool interrupted = CancelRead(static_cast<std::size_t>(&channel - channels_.data()));
         const bool hadMedium = channel.iso != nullptr && !channel.ejected;

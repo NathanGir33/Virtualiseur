@@ -356,8 +356,11 @@ void Pit8254::TimerThread(std::stop_token stop)
 // ---------------------------------------------------------------------------
 // CMOS RTC
 
-CmosRtc::CmosRtc(std::uint64_t ramBytes, bool localTime) : localTime_(localTime)
+CmosRtc::CmosRtc(std::uint64_t ramBytes, bool localTime, DeviceLock& lock, InterruptSink& sink)
+    : localTime_(localTime), lock_(lock), sink_(sink)
 {
+    wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    thread_ = std::jthread([this](std::stop_token stop) { TimerThread(stop); });
     registers_[0x0A] = 0x26;
     registers_[0x0B] = 0x02; // 24-hour mode, BCD.
     registers_[0x0D] = 0x80; // Valid RAM and time.
@@ -374,6 +377,108 @@ CmosRtc::CmosRtc(std::uint64_t ramBytes, bool localTime) : localTime_(localTime)
         ? (std::min<std::uint64_t>)(0xFFFF, ((std::min)(ramBytes, 0xC0000000ull) - 16 * mib) / 65536) : 0;
     registers_[0x34] = static_cast<std::uint8_t>(above16 & 0xFF);
     registers_[0x35] = static_cast<std::uint8_t>(above16 >> 8);
+}
+
+CmosRtc::~CmosRtc()
+{
+    thread_.request_stop();
+    if (wake_ != nullptr) SetEvent(wake_);
+    if (thread_.joinable()) thread_.join();
+    if (wake_ != nullptr) CloseHandle(wake_);
+}
+
+void CmosRtc::Raise(std::uint8_t flag)
+{
+    auto& status = registers_[0x0C];
+    status |= flag;
+    // IRQF: a flag whose interrupt is enabled in register B (same bit).
+    const bool pending = (status & registers_[0x0B] & 0x70) != 0;
+    if (pending && (status & 0x80) == 0) {
+        status |= 0x80;
+        if (!lineHigh_) {
+            lineHigh_ = true;
+            sink_.SetGsi(IsaIrqToGsi(8), true);
+            ++irqCount_;
+        }
+    }
+}
+
+bool CmosRtc::AlarmMatches() const
+{
+    // Seconds, minutes, hours against their alarm registers (1, 3, 5);
+    // 0xC0-0xFF in an alarm register means "any".
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm local{};
+    if (localTime_) localtime_s(&local, &now);
+    else gmtime_s(&local, &now);
+    const unsigned values[3] = {static_cast<unsigned>(local.tm_sec), static_cast<unsigned>(local.tm_min),
+                                static_cast<unsigned>(local.tm_hour)};
+    for (int index = 0; index < 3; ++index) {
+        const auto alarm = registers_[1 + 2 * index];
+        if ((alarm & 0xC0) == 0xC0) continue;
+        if (alarm != Encode(values[index])) return false;
+    }
+    return true;
+}
+
+void CmosRtc::TimerThread(std::stop_token stop)
+{
+    SetThreadDescription(GetCurrentThread(), L"RTC (IRQ 8)");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer == nullptr) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    // Update-ended: on each host second boundary.
+    const auto nextSecond = [] {
+        const auto now = std::chrono::system_clock::now();
+        const auto next = std::chrono::ceil<std::chrono::seconds>(now + std::chrono::milliseconds(1));
+        return Clock::now() + std::chrono::duration_cast<Clock::duration>(next - now);
+    };
+    auto second = nextSecond();
+    Clock::time_point periodic{};
+    Clock::duration period{};
+    while (!stop.stop_requested()) {
+        {
+            const DeviceGuard guard(lock_);
+            // Periodic rate: 32768 Hz >> (rate - 1); rates 1 and 2 are 256
+            // and 128 Hz; 0 stops it. Only while PIE is set.
+            const unsigned rate = registers_[0x0A] & 0x0F;
+            const bool on = (registers_[0x0B] & 0x40) != 0 && rate != 0;
+            const auto hertz = rate == 1 ? 256u : rate == 2 ? 128u : (32768u >> (rate - 1));
+            const auto wanted = on ? std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(1'000'000'000 / hertz))
+                                   : Clock::duration{};
+            if (wanted != period) {
+                period = wanted;
+                periodic = Clock::now() + period;
+            }
+        }
+        auto deadline = second;
+        if (period != Clock::duration{} && periodic < deadline) deadline = periodic;
+        const auto remaining = deadline - Clock::now();
+        if (remaining > Clock::duration{}) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -(std::max<std::int64_t>)(1, std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() / 100);
+            HANDLE handles[2] = {wake_, timer};
+            if (timer != nullptr && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0) continue; // Reprogrammed.
+            } else {
+                std::this_thread::sleep_for(remaining);
+            }
+        }
+        if (stop.stop_requested()) break;
+        const auto now = Clock::now();
+        const DeviceGuard guard(lock_);
+        if (period != Clock::duration{} && now >= periodic) {
+            Raise(0x40); // PF.
+            periodic += period;
+            if (now - periodic > 8 * period) periodic = now + period; // Far behind: no burst.
+        }
+        if (now >= second) {
+            Raise(0x10); // UF.
+            if (AlarmMatches()) Raise(0x20); // AF.
+            second = nextSecond();
+        }
+    }
+    if (timer != nullptr) CloseHandle(timer);
 }
 
 std::uint8_t CmosRtc::Encode(unsigned value) const noexcept
@@ -405,8 +510,13 @@ std::uint8_t CmosRtc::ReadData()
     case 0x32: return Encode(static_cast<unsigned>((local.tm_year + 1900) / 100));
     case 0x0A: return static_cast<std::uint8_t>(registers_[0x0A] & 0x7F); // UIP never set.
     case 0x0C: {
+        // Reading C acknowledges: flags cleared, IRQ 8 lowered.
         const auto value = registers_[0x0C];
         registers_[0x0C] = 0;
+        if (lineHigh_) {
+            lineHigh_ = false;
+            sink_.SetGsi(IsaIrqToGsi(8), false);
+        }
         return value;
     }
     default: return registers_[index_];
@@ -426,8 +536,13 @@ void CmosRtc::IoWrite(std::uint16_t port, std::uint8_t, std::uint32_t value)
         return;
     }
     if (index_ == 0x0C || index_ == 0x0D) return;
-    if (index_ <= 0x09 || index_ == 0x32) return; // Guest time writes are ignored: host clock wins.
+    // Guest time writes are ignored: host clock wins (alarm registers 1, 3, 5 are kept).
+    if ((index_ <= 0x09 && index_ != 0x01 && index_ != 0x03 && index_ != 0x05) || index_ == 0x32) return;
     registers_[index_] = byte;
+    if (index_ == 0x0A || index_ == 0x0B) {
+        SetEvent(wake_); // Rate or interrupt enables changed.
+        if (index_ == 0x0B) Raise(0); // An enable bit set over a flag already up.
+    }
 }
 
 // ---------------------------------------------------------------------------

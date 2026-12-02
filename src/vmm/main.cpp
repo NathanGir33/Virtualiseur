@@ -37,6 +37,9 @@ void PrintUsage()
         "  --memory <MiB>            Mémoire vive (défaut 2048)\n"
         "  --cpus <n>                Nombre de vCPU (défaut 1)\n"
         "  --iso <fichier.iso>       ISO attachée au lecteur CD-ROM\n"
+        "  --iso2 <fichier.iso>      Second lecteur CD-ROM, maître primaire (pilotes virtio-win) ; disque virtio seulement\n"
+        "  --cd-boot-key             Appuie sur Espace au démarrage du CD par le firmware (Windows : « Press any key »),\n"
+        "                            la première fois seulement\n"
         "  --disk <fichier.img>      Disque brut (créé sparse s'il manque, voir --disk-size)\n"
         "  --disk-size <MiB>         Taille du disque à créer\n"
         "  --disk-bus virtio|ide     Bus du disque (défaut virtio, le plus rapide)\n"
@@ -136,6 +139,8 @@ Options ParseOptions(const std::vector<std::string>& args)
         else if (option == "--memory") options.vm.memoryMiB = ParseNumber(next(), "--memory");
         else if (option == "--cpus") options.vm.cpus = static_cast<std::uint32_t>(ParseNumber(next(), "--cpus"));
         else if (option == "--iso") options.vm.iso = Utf8Path(next());
+        else if (option == "--iso2") options.vm.iso2 = Utf8Path(next());
+        else if (option == "--cd-boot-key") options.vm.cdBootKey = true;
         else if (option == "--disk") options.vm.disk = Utf8Path(next());
         else if (option == "--disk-size") options.vm.diskSizeMiB = ParseNumber(next(), "--disk-size");
         else if (option == "--disk-bus") {
@@ -493,6 +498,11 @@ void ControlThread(std::stop_token stop, VmSlot& slot, std::wstring pipeName)
                     }
                 }
                 else if (command == "cable") reply = vm->CableConnected() ? "on" : "off";
+                else if (command == "regs") reply = vm->DebugState();
+                else if (command.rfind("keys ", 0) == 0) {
+                    const auto unknown = vm->PressKeys(command.substr(5));
+                    reply = unknown.empty() ? "ok" : "error: touche inconnue « " + unknown + " »";
+                }
                 else if (command == "cdrom") reply = vm->CdromImage().empty() ? "empty" : PathUtf8(vm->CdromImage());
                 else if (command == "cdrom-lock") reply = vm->CdromLocked() ? "locked" : "unlocked";
                 else if (command == "cdrom-eject" || command.rfind("cdrom-insert ", 0) == 0) {

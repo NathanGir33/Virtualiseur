@@ -79,6 +79,13 @@ struct VmConfig {
     std::uint32_t cpus = 1;
     std::uint64_t memoryMiB = 2048;
     std::filesystem::path iso;
+    // Second CD-ROM drive, primary master (virtio-win drivers for Windows
+    // Setup): only with a virtio disk; its disc stays for the session.
+    std::filesystem::path iso2;
+    // Space pressed every 500 ms for 5 s once the firmware starts the CD
+    // (Windows: "Press any key to boot from CD or DVD"), the first time only:
+    // after Setup's reboot the machine must start from its disk.
+    bool cdBootKey = false;
     std::filesystem::path disk;
     std::uint64_t diskSizeMiB = 0;
     DiskBus diskBus = DiskBus::Virtio;
@@ -201,7 +208,7 @@ public:
     // without a graphical screen yet.
     bool WriteThumbnail(const std::filesystem::path& path, std::uint32_t maxWidth);
     // Live disk snapshot: freezes the guest file systems through
-    // qemu-guest-agent (4 s at most), switches the disk to a new layer, thaws.
+    // qemu-guest-agent (12 s at most: VSS), switches the disk to a new layer, thaws.
     // Without the freeze the snapshot is taken anyway, crash-consistent.
     // `state` is "frozen" or "crash"; `detail` says how, in French.
     std::uint32_t TakeLiveSnapshot(const std::wstring& name, std::string& state, std::string& detail);
@@ -225,6 +232,10 @@ public:
 
     // Host input (thread-safe).
     void KeyboardScanCode(std::uint8_t code);
+    // Key presses from the control pipe ("keys enter alt+n wait500 t e s t"):
+    // physical keys of a QWERTY board (scan code set 1). Empty if all were
+    // understood, else the first unknown token.
+    std::string PressKeys(const std::string& sequence);
     // Guest keyboard LEDs (bit 1 Num Lock, bit 2 Caps Lock), -1 if unknown.
     int KeyboardLeds() const;
     void MouseMotion(int dx, int dy, int wheel, std::uint8_t buttons);
@@ -243,6 +254,10 @@ public:
     bool MicrophoneEnabled() const;
 
     std::string Statistics() const;
+    // Diagnostic (control pipe "regs"): pauses the VM a moment and describes
+    // each vCPU (RIP, RFLAGS, CR8, interrupt shadow, code bytes at RIP) and
+    // its local APIC (TPR, timer, highest IRR/ISR vectors).
+    std::string DebugState();
 
     // Guest agent (clipboard, file transfer), or nullptr without a display.
     GuestAgent* Agent() const noexcept { return agent_.get(); }
@@ -296,6 +311,8 @@ private:
     std::unique_ptr<GuestMemory> memory_;
     std::optional<virtualiseur::whp::VirtualDisk> disk_;
     std::unique_ptr<virtualiseur::whp::Iso9660Image> iso_;
+    std::unique_ptr<virtualiseur::whp::Iso9660Image> iso2_;
+    std::string firmwareLine_; // Serial output being watched for the CD boot (cdBootKey).
     std::optional<FramebufferInfo> framebuffer_;
 
     mutable DeviceLock deviceLock_;
@@ -356,6 +373,7 @@ private:
     std::unique_ptr<std::atomic_uint32_t[]> portCounts_ = std::make_unique<std::atomic_uint32_t[]>(65536);
     std::atomic_uint64_t unhandledPorts_ = 0;
     std::chrono::steady_clock::time_point haltSince_{};
+    std::jthread cdBootKeys_; // Last: stopped before the devices go.
 };
 
 } // namespace vmm
