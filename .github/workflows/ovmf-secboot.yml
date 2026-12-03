@@ -1,0 +1,94 @@
+# OVMF with Secure Boot and TPM 2.0, without SMM (Windows Hypervisor
+# Platform has no System Management Mode, and the Secure Boot builds of the
+# distributions require it). Built from a pinned EDK2 tag; the Secure Boot
+# variable template gets Microsoft's certificates (2011 and 2023: PK, KEK,
+# db) and the dbx update, from pinned sources. Every hash is printed: the
+# files are then published as a firmware release and pinned in
+# tools/fetch-ovmf.ps1.
+#
+# Without SMM the guest system can write the variable store itself:
+# acceptable for a desktop hypervisor, documented.
+name: OVMF Secure Boot (sans SMM)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/ovmf]
+    paths: ['.github/workflows/ovmf-secboot.yml']
+
+permissions:
+  contents: read
+
+env:
+  EDK2_TAG: edk2-stable202502
+  EDK2_COMMIT: fbe0805b2091393406952e84724188f8c1941837
+  VIRT_FIRMWARE: virt-firmware==26.10
+  SECUREBOOT_OBJECTS_COMMIT: 81b51ff1a4bcbba9f61464df6c2d9413b86f687d
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Outils de compilation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential uuid-dev iasl nasm python3 python3-venv
+          gcc --version | head -1; nasm -v; iasl -v | head -2
+
+      - name: Sources EDK2 (tag épinglé)
+        run: |
+          git clone --depth 1 --branch "$EDK2_TAG" https://github.com/tianocore/edk2.git
+          cd edk2
+          test "$(git rev-parse HEAD)" = "$EDK2_COMMIT"
+          git submodule update --init --depth 1 --recursive
+          git submodule status
+
+      - name: Compilation (Secure Boot, TPM 2.0, sans SMM)
+        run: |
+          cd edk2
+          make -C BaseTools -j"$(nproc)"
+          . ./edksetup.sh
+          build -a X64 -t GCC5 -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc \
+            -D FD_SIZE_4MB \
+            -D SECURE_BOOT_ENABLE=TRUE \
+            -D TPM2_ENABLE=TRUE \
+            -D SMM_REQUIRE=FALSE \
+            -D BUILD_SHELL=FALSE
+          ls -l Build/OvmfX64/RELEASE_GCC5/FV/OVMF_CODE.fd Build/OvmfX64/RELEASE_GCC5/FV/OVMF_VARS.fd
+
+      - name: Modèle de variables avec les clés Microsoft
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --quiet "$VIRT_FIRMWARE"
+          curl -fsSL -o DBXUpdate.bin \
+            "https://raw.githubusercontent.com/microsoft/secureboot_objects/$SECUREBOOT_OBJECTS_COMMIT/PostSignedObjects/DBX/amd64/DBXUpdate.bin"
+          sha256sum DBXUpdate.bin
+          mkdir out
+          cp edk2/Build/OvmfX64/RELEASE_GCC5/FV/OVMF_CODE.fd out/OVMF_CODE_4M.secboot.fd
+          cp edk2/Build/OvmfX64/RELEASE_GCC5/FV/OVMF_VARS.fd out/OVMF_VARS_4M.blank.fd
+          # PK: Microsoft's "Windows OEM Devices" (KEK updates from Windows
+          # Update are signed for it); KEK 2011 + 2023; db: Windows PCA 2011,
+          # UEFI CA 2011, Windows UEFI CA 2023, UEFI CA 2023, Option ROM CA 2023.
+          venv/bin/virt-fw-vars --input out/OVMF_VARS_4M.blank.fd --output out/OVMF_VARS_4M.secboot.fd \
+            --enroll-microsoft --microsoft-kek all --microsoft-db all \
+            --set-dbx DBXUpdate.bin --secure-boot
+          venv/bin/virt-fw-vars --input out/OVMF_VARS_4M.secboot.fd --print --verbose | tee out/OVMF_VARS_4M.secboot.txt
+
+      - name: Licences et empreintes
+        run: |
+          cp edk2/License.txt out/EDK2-License.txt
+          cp edk2/CryptoPkg/Library/OpensslLib/openssl/LICENSE.txt out/OpenSSL-LICENSE.txt
+          {
+            echo "EDK2 $EDK2_TAG ($EDK2_COMMIT), OvmfPkgX64, RELEASE GCC5"
+            echo "Options : FD_SIZE_4MB SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE SMM_REQUIRE=FALSE BUILD_SHELL=FALSE"
+            echo "Clés : $VIRT_FIRMWARE --enroll-microsoft --microsoft-kek all --microsoft-db all"
+            echo "dbx : microsoft/secureboot_objects@$SECUREBOOT_OBJECTS_COMMIT PostSignedObjects/DBX/amd64/DBXUpdate.bin"
+            echo
+            (cd out && sha256sum OVMF_CODE_4M.secboot.fd OVMF_VARS_4M.blank.fd OVMF_VARS_4M.secboot.fd)
+          } | tee out/BUILD-INFO.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ovmf-secboot-${{ env.EDK2_TAG }}
+          path: out/
+          if-no-files-found: error
