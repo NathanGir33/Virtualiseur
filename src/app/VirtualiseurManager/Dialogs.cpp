@@ -104,7 +104,6 @@ enum ControlId : int {
     IdVirtioIso,
     IdBrowseVirtio,
     IdVirtioInfo,
-    IdDownload,
     IdUnattend,
     IdEdition,
     IdUser,
@@ -2601,16 +2600,18 @@ private:
 
 namespace {
 
-// After "New VM" for a Windows ISO: the virtio-win drivers (an ISO already
-// there, or downloaded and checked against the pinned SHA-256) and the
-// optional unattended install, whose CD replaces virtio-win in the second drive.
+// After "New VM" for a Windows ISO. Everything the machine needs is
+// installed by itself: virtio-win (an ISO already there, or downloaded and
+// checked against its pinned SHA-256) and spice-vdagent go on a setup CD
+// whose script runs at the first logon. Setup asks its usual questions, or
+// none ("sans questions": disk, account, language answered in advance).
 class WindowsSetupDialog final : public Form {
 public:
     WindowsSetupDialog(const fs::path& library, const std::vector<VmEntry>& existing, VmConfig& config)
         : library_(library), existing_(existing), config_(config) {}
 
     static constexpr int kWidth = 640;
-    static constexpr int kHeight = 604;
+    static constexpr int kHeight = 620;
 
 private:
     static constexpr int kLeft = 28;
@@ -2621,8 +2622,7 @@ private:
     // The manager's verified copy, else the virtio-win ISO of another machine.
     fs::path SuggestedVirtioWin() const
     {
-        const auto own = windows::DefaultVirtioWinPath(library_);
-        if (PathExists(own)) return own;
+        if (windows::PinnedPresent(library_, windows::kVirtioWin)) return windows::PinnedPath(library_, windows::kVirtioWin);
         for (const auto& vm : existing_) {
             const auto& iso2 = vm.config.iso2;
             if (!iso2.empty() && _wcsnicmp(iso2.filename().c_str(), L"virtio-win", 10) == 0 && PathExists(iso2)) return iso2;
@@ -2634,37 +2634,37 @@ private:
     {
         AddStatic(-1, L"Pilotes et installation de Windows", kLeft, 18, kRight - kLeft, 36, ui::Font().title, color::kText);
         AddStatic(-1,
-                  L"Windows n'a pas de pilote pour les périphériques virtio (disque, réseau, affichage) : ils viennent de "
-                  L"l'ISO virtio-win, montée dans un second lecteur. Sans elle, le disque passe en IDE (plus lent) et la "
-                  L"machine n'a pas de réseau.",
-                  kLeft, 58, kRight - kLeft, 56, ui::Font().caption, color::kSecondary);
+                  L"Tout s'installe tout seul : Windows voit son disque dès l'installation, puis à la première ouverture "
+                  L"de session un script installe les pilotes virtio-win (disque, réseau, affichage, clavier et souris), "
+                  L"l'agent invité QEMU (arrêt propre, instantanés), l'agent SPICE (presse-papiers) et le service qui fait "
+                  L"suivre au bureau la taille de la fenêtre.",
+                  kLeft, 58, kRight - kLeft, 76, ui::Font().caption, color::kSecondary);
 
-        AddHeading(-1, L"Pilotes virtio-win", kLeft, 124, kRight - kLeft);
-        AddLabel(-1, L"Image ISO :", kLeft, 158);
-        AddEdit(-1, IdVirtioIso, SuggestedVirtioWin().wstring(), kField, 158, kFieldWidth - 108);
-        SendMessageW(Item(IdVirtioIso), EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"virtio-win.iso…"));
-        AddButton(-1, IdBrowseVirtio, L"Parcourir…", kRight - 100, 156, 100);
-        AddStatic(-1, L"", kField, 196, kFieldWidth - 236, 40, ui::Font().caption, color::kSecondary, SS_LEFT, IdVirtioInfo);
-        AddButton(-1, IdDownload, L"Télécharger (" + FormatBytes(windows::kVirtioWinBytes) + L")", kRight - 224, 194, 224);
+        AddHeading(-1, L"Pilotes virtio-win", kLeft, 144, kRight - kLeft);
+        AddLabel(-1, L"Image ISO :", kLeft, 178);
+        AddEdit(-1, IdVirtioIso, SuggestedVirtioWin().wstring(), kField, 178, kFieldWidth - 108);
+        SendMessageW(Item(IdVirtioIso), EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Téléchargée à la création…"));
+        AddButton(-1, IdBrowseVirtio, L"Parcourir…", kRight - 100, 176, 100);
+        AddStatic(-1, L"", kField, 216, kFieldWidth, 40, ui::Font().caption, color::kSecondary, SS_LEFT, IdVirtioInfo);
 
-        AddHeading(-1, L"Installation automatique", kLeft, 254, kRight - kLeft);
-        AddCheck(-1, IdUnattend, L"Installer Windows sans questions (fichier autounattend.xml)", kLeft, 286, kRight - kLeft);
+        AddHeading(-1, L"Installation de Windows", kLeft, 270, kRight - kLeft);
+        AddCheck(-1, IdUnattend, L"Sans questions (fichier autounattend.xml complet)", kLeft, 302, kRight - kLeft);
         AddStatic(-1,
-                  L"Disque entier pour Windows, compte local administrateur, puis à la première ouverture de session : "
-                  L"pilotes virtio-win et agent invité QEMU (arrêt propre, instantanés cohérents).",
-                  kLeft + 24, 314, kRight - kLeft - 24, 40, ui::Font().caption, color::kSecondary);
+                  L"Disque entier pour Windows, compte local administrateur ouvert automatiquement. Sinon, Windows pose "
+                  L"ses questions habituelles (langue, disque, compte) ; les pilotes s'installent pareil.",
+                  kLeft + 24, 330, kRight - kLeft - 24, 40, ui::Font().caption, color::kSecondary);
         const auto defaults = windows::DefaultUnattendOptions(config_.iso, config_.name);
-        AddLabel(-1, L"Édition :", kLeft, 366);
-        AddCombo(-1, IdEdition, {L"Windows 10 Professionnel", L"Windows 10 Famille"}, kField, 366, 260);
-        AddLabel(-1, L"Utilisateur :", kLeft, 406);
-        AddEdit(-1, IdUser, defaults.user, kField, 406, 260);
-        AddLabel(-1, L"Mot de passe :", kLeft, 446);
-        AddEdit(-1, IdPassword, L"", kField, 446, 260, ES_AUTOHSCROLL | ES_PASSWORD);
+        AddLabel(-1, L"Édition :", kLeft, 382);
+        AddCombo(-1, IdEdition, {L"Windows 10 Professionnel", L"Windows 10 Famille"}, kField, 382, 260);
+        AddLabel(-1, L"Utilisateur :", kLeft, 422);
+        AddEdit(-1, IdUser, defaults.user, kField, 422, 260);
+        AddLabel(-1, L"Mot de passe :", kLeft, 462);
+        AddEdit(-1, IdPassword, L"", kField, 462, 260, ES_AUTOHSCROLL | ES_PASSWORD);
         AddStatic(-1,
                   L"Facultatif. Il est écrit dans windows-setup.iso (dossier de la machine), encodé mais pas chiffré : "
                   L"vide le second lecteur après l'installation. Langue " + defaults.uiLanguage + L", fuseau « " +
                       defaults.timeZone + L" », clavier et formats de cet ordinateur.",
-                  kField, 480, kFieldWidth, 40, ui::Font().caption, color::kSecondary);
+                  kField, 496, kFieldWidth, 40, ui::Font().caption, color::kSecondary);
 
         AddStatic(-1, L"", kLeft, kHeight - 86, kRight - kLeft, 20, ui::Font().caption, color::kRed, SS_LEFT, IdMessage);
         AddButton(-1, IDOK, L"Créer", kRight - 212, kHeight - 46, 100, 32, true);
@@ -2693,9 +2693,6 @@ private:
         case IdVirtioIso:
             if (code == EN_KILLFOCUS) UpdateVirtioInfo();
             break;
-        case IdDownload:
-            Download();
-            break;
         case IdUnattend:
             if (code == BN_CLICKED) UpdateUnattend();
             break;
@@ -2704,21 +2701,31 @@ private:
         }
     }
 
-    void Download()
+    // Downloads the pinned files still missing (virtio-win unless an ISO was
+    // chosen, spice-vdagent), one progress window each. False if the user
+    // cancelled or virtio-win could not be had; spice-vdagent is optional.
+    bool DownloadMissing(bool needVirtioWin)
     {
-        const auto target = windows::DefaultVirtioWinPath(library_);
-        bool cancelled = false;
-        std::wstring message;
-        ProgressDialog progress(L"Téléchargement de virtio-win " + std::wstring(windows::kVirtioWinVersion) +
-                                    L" (archive Fedora), vérifié par son empreinte SHA-256…",
-                                [&](const Progress& report) { return windows::DownloadVirtioWin(target, report, cancelled, message); });
-        if (progress.Run(window_, L"Télécharger virtio-win", ProgressDialog::kWidth, ProgressDialog::kHeight)) {
-            SetText(IdVirtioIso, target.wstring());
-            UpdateVirtioInfo();
-            SetMessage(message, false);
-        } else if (!progress.Cancelled()) {
-            SetMessage(message);
+        std::vector<const windows::PinnedFile*> files;
+        if (needVirtioWin) files.push_back(&windows::kVirtioWin);
+        if (!windows::PinnedPresent(library_, windows::kSpiceVdagent)) files.push_back(&windows::kSpiceVdagent);
+        for (const auto* file : files) {
+            const auto target = windows::PinnedPath(library_, *file);
+            bool cancelled = false;
+            std::wstring message;
+            ProgressDialog progress(L"Téléchargement de " + std::wstring(file->label) + L" (" + FormatBytes(file->bytes) +
+                                        L"), vérifié par son empreinte SHA-256…",
+                                    [&](const Progress& report) { return windows::DownloadPinned(*file, target, report, cancelled, message); });
+            if (progress.Run(window_, L"Télécharger " + std::wstring(file->label), ProgressDialog::kWidth, ProgressDialog::kHeight)) continue;
+            if (progress.Cancelled()) return false;
+            if (file == &windows::kVirtioWin) {
+                Fail(-1, IdVirtioIso, message + L" Choisis une ISO virtio-win déjà téléchargée.");
+                return false;
+            }
+            MessageBoxW(window_, (message + L"\n\nLa machine sera créée sans l'agent SPICE (presse-papiers) ; le reste s'installe normalement.").c_str(),
+                        L"Agent SPICE", MB_OK | MB_ICONWARNING);
         }
+        return true;
     }
 
     void UpdateVirtioInfo()
@@ -2727,9 +2734,10 @@ private:
         virtioOk_ = false;
         std::wstring info;
         COLORREF infoColor = color::kSecondary;
-        const auto own = windows::DefaultVirtioWinPath(library_);
+        const auto own = windows::PinnedPath(library_, windows::kVirtioWin);
         if (path.empty()) {
-            info = L"Aucune : disque IDE, sans réseau ni pilotes.";
+            info = L"Aucune : " + std::wstring(windows::kVirtioWin.label) + L" (" + FormatBytes(windows::kVirtioWin.bytes) +
+                   L") sera téléchargée depuis l'archive Fedora et vérifiée (SHA-256) en créant la machine.";
         } else if (!PathExists(path)) {
             info = L"Fichier introuvable.";
             infoColor = color::kRed;
@@ -2739,16 +2747,18 @@ private:
                 virtioOk_ = !iso.ListDirectory("viostor/w10/amd64").empty();
             } catch (const std::exception&) {
             }
-            std::error_code error;
-            const bool verified = _wcsicmp(path.c_str(), own.c_str()) == 0 && fs::file_size(path, error) == windows::kVirtioWinBytes;
+            const bool verified = _wcsicmp(path.c_str(), own.c_str()) == 0 && windows::PinnedPresent(library_, windows::kVirtioWin);
             info = !virtioOk_ ? L"Ce n'est pas une ISO virtio-win (viostor\\w10\\amd64 absent)."
-                   : verified ? L"virtio-win " + std::wstring(windows::kVirtioWinVersion) + L", téléchargée et vérifiée (SHA-256)."
+                   : verified ? std::wstring(windows::kVirtioWin.label) + L", téléchargée et vérifiée (SHA-256)."
                               : L"ISO virtio-win : pilotes Windows 10 présents.";
             infoColor = virtioOk_ ? color::kGreen : color::kRed;
         }
+        if (!windows::PinnedPresent(library_, windows::kSpiceVdagent)) {
+            info += L" " + std::wstring(windows::kSpiceVdagent.label) + L" (" + FormatBytes(windows::kSpiceVdagent.bytes) +
+                    L") sera téléchargé aussi.";
+        }
         SetText(IdVirtioInfo, info);
         SetColor(IdVirtioInfo, infoColor);
-        EnableWindow(Item(IdDownload), !PathExists(own));
     }
 
     void UpdateUnattend()
@@ -2760,35 +2770,32 @@ private:
     bool Commit() override
     {
         UpdateVirtioInfo();
-        const fs::path virtioWin = TextOf(IdVirtioIso);
+        fs::path virtioWin = TextOf(IdVirtioIso);
         if (!virtioWin.empty() && !virtioOk_) {
             Fail(-1, IdVirtioIso, PathExists(virtioWin) ? L"Cette image n'a pas les pilotes virtio-win pour Windows 10."
                                                          : L"L'ISO virtio-win indiquée est introuvable.");
             return false;
         }
-        const bool unattend = Checked(IdUnattend);
-        if (unattend && virtioWin.empty()) {
-            Fail(-1, IdVirtioIso, L"L'installation automatique a besoin de virtio-win (pilote du disque).");
-            return false;
-        }
-        if (!unattend) {
-            // virtio-win in the second drive, or an IDE disk without it.
-            config_.iso2 = virtioWin;
-            config_.diskBus = virtioWin.empty() ? DiskBus::Ide : DiskBus::Virtio;
-            return true;
-        }
         auto options = windows::DefaultUnattendOptions(config_.iso, config_.name);
-        options.edition = ComboIndex(IdEdition) == 1 ? windows::Edition::Home : windows::Edition::Pro;
-        options.user = TextOf(IdUser);
-        options.password = ReadText(Item(IdPassword)); // Spaces count in a password.
-        if (!windows::ValidUserName(options.user)) {
-            Fail(-1, IdUser, L"Nom d'utilisateur invalide (1 à 20 caractères, sans \" / \\ [ ] : ; | = , + * ? < > @).");
-            return false;
+        options.unattended = Checked(IdUnattend);
+        if (options.unattended) {
+            options.edition = ComboIndex(IdEdition) == 1 ? windows::Edition::Home : windows::Edition::Pro;
+            options.user = TextOf(IdUser);
+            options.password = ReadText(Item(IdPassword)); // Spaces count in a password.
+            if (!windows::ValidUserName(options.user)) {
+                Fail(-1, IdUser, L"Nom d'utilisateur invalide (1 à 20 caractères, sans \" / \\ [ ] : ; | = , + * ? < > @).");
+                return false;
+            }
         }
+        if (!DownloadMissing(virtioWin.empty())) return false;
+        if (virtioWin.empty()) virtioWin = windows::PinnedPath(library_, windows::kVirtioWin);
+        const fs::path vdagent = windows::PinnedPresent(library_, windows::kSpiceVdagent)
+                                     ? windows::PinnedPath(library_, windows::kSpiceVdagent)
+                                     : fs::path{};
         const auto target = library_ / config_.name / L"windows-setup.iso";
         std::wstring message;
         HCURSOR previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-        const bool ok = windows::BuildSetupIso(virtioWin, options, target, message);
+        const bool ok = windows::BuildSetupIso(virtioWin, vdagent, options, target, message);
         SetCursor(previous);
         if (!ok) {
             Fail(-1, IdVirtioIso, message);

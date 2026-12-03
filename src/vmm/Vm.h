@@ -386,6 +386,19 @@ private:
     std::unique_ptr<std::atomic_uint32_t[]> portCounts_ = std::make_unique<std::atomic_uint32_t[]>(65536);
     std::atomic_uint64_t unhandledPorts_ = 0;
     std::chrono::steady_clock::time_point haltSince_{};
+    // Window resizes the display driver did not follow: after
+    // kResizeFallback, the size goes to spice-vdagent (VDAgentMonitorsConfig),
+    // which sets the mode (X11 desktops whose compositor ignores virtio-gpu's
+    // display events). A guest that follows through virtio-gpu (GNOME,
+    // Windows with viogpudo and its vgpusrv service) gets nothing more.
+    static constexpr std::chrono::milliseconds kResizeFallback{3000};
+    void ResizeFallbackLoop(std::stop_token stop);
+    std::mutex resizeMutex_;
+    std::condition_variable_any resizeWake_;
+    std::uint64_t resizePending_ = 0; // width << 32 | height, 0: none.
+    std::chrono::steady_clock::time_point resizeDeadline_{};
+    bool resizeLogged_ = false;
+    std::jthread resizeFallback_; // Stopped before the devices go.
     std::jthread cdBootKeys_; // Last: stopped before the devices go.
 };
 

@@ -237,7 +237,9 @@ Vm::~Vm()
         if (thread.joinable()) thread.join();
     }
     // Stop device threads before the partition and guest memory go away;
-    // notification threads first, they reach the network backend.
+    // notification threads first, they reach the network backend. Their
+    // doorbells go with the partition.
+    if (partition_) partition_->BeginTeardown();
     for (auto& function : pciFunctions_) function->Shutdown();
     agent_.reset();
     qemuAgent_.reset();
@@ -1264,8 +1266,49 @@ bool Vm::GpuCursorSnapshot(GpuCursor& cursor)
 void Vm::RequestDisplaySize(std::uint32_t width, std::uint32_t height)
 {
     if (virtioGpu_ == nullptr) return;
-    const DeviceGuard guard(virtioGpu_->Lock());
-    virtioGpu_->RequestDisplaySize(width, height);
+    {
+        const DeviceGuard guard(virtioGpu_->Lock());
+        virtioGpu_->RequestDisplaySize(width, height);
+    }
+    if (agent_ == nullptr) return;
+    {
+        const std::lock_guard lock(resizeMutex_);
+        resizePending_ = (static_cast<std::uint64_t>(width) << 32) | height;
+        resizeDeadline_ = std::chrono::steady_clock::now() + kResizeFallback;
+        if (!resizeFallback_.joinable()) resizeFallback_ = std::jthread([this](std::stop_token stop) { ResizeFallbackLoop(stop); });
+    }
+    resizeWake_.notify_all();
+}
+
+void Vm::ResizeFallbackLoop(std::stop_token stop)
+{
+    SetThreadDescription(GetCurrentThread(), L"Taille d'écran (agent)");
+    std::unique_lock lock(resizeMutex_);
+    while (!stop.stop_requested()) {
+        if (resizePending_ == 0) {
+            resizeWake_.wait(lock, stop, [this] { return resizePending_ != 0; });
+            continue;
+        }
+        // Each new request moves the deadline: only the final size is sent.
+        const auto deadline = resizeDeadline_;
+        if (resizeWake_.wait_until(lock, stop, deadline, [this, deadline] { return resizeDeadline_ != deadline; })) continue;
+        if (stop.stop_requested()) return;
+        const auto wanted = resizePending_;
+        resizePending_ = 0;
+        const auto width = static_cast<std::uint32_t>(wanted >> 32);
+        const auto height = static_cast<std::uint32_t>(wanted);
+        const auto [scanoutWidth, scanoutHeight] = virtioGpu_->ScanoutSize();
+        if (scanoutWidth == 0 || (scanoutWidth == width && scanoutHeight == height)) continue; // Followed (or no driver yet).
+        if (!agent_->Ready() || !agent_->GuestHasCapability(GuestAgent::kCapMonitorsConfig)) continue;
+        if (!resizeLogged_) {
+            resizeLogged_ = true;
+            VMM_INFO("Taille d'écran : le pilote d'affichage ne suit pas la fenêtre (%ux%u), elle passe par spice-vdagent.", width, height);
+        }
+        VMM_DEBUG("spice-vdagent : écran %ux%u demandé (pilote à %ux%u).", width, height, scanoutWidth, scanoutHeight);
+        lock.unlock();
+        agent_->SendMonitorsConfig(width, height);
+        lock.lock();
+    }
 }
 
 bool Vm::TabletReady() const

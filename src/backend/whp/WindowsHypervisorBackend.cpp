@@ -442,7 +442,7 @@ void Partition::DeleteDoorbell(void* value) noexcept
     auto* doorbell = static_cast<Doorbell*>(value);
     if (doorbell == nullptr) return;
     const auto& api = DoorbellApi::Get();
-    if (handle_ != nullptr) {
+    if (handle_ != nullptr && !tearingDown_) {
         if (doorbell->port != nullptr) (void)api.deletePort(handle_, doorbell->port);
         else (void)api.unregisterEvent(handle_, &doorbell->match);
     }

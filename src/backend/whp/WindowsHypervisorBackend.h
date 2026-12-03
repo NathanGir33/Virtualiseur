@@ -87,6 +87,11 @@ public:
     // Returns nullptr when this host lacks doorbells or refuses the address.
     void* CreateDoorbell(std::uint64_t guestPhysicalAddress, HANDLE event) noexcept;
     void DeleteDoorbell(void* doorbell) noexcept;
+    // The partition is about to be deleted: doorbells deleted from now on
+    // only free their memory, WHvDeletePartition releases them all.
+    // WHvDeleteNotificationPort was seen hanging in the kernel (vid.sys)
+    // while a VM was torn down after heavy disk I/O, the process never exiting.
+    void BeginTeardown() noexcept { tearingDown_ = true; }
     HRESULT LastDoorbellError() const noexcept { return lastDoorbellError_; }
     void* GetHostAddressForGuestPhysicalAddress(std::uint64_t guestPhysicalAddress, std::size_t sizeInBytes) const noexcept;
     WHV_TRANSLATE_GVA_RESULT TranslateGuestVirtualAddress(
@@ -109,6 +114,7 @@ private:
     WHV_PARTITION_HANDLE handle_ = nullptr;
     WHV_SYNTHETIC_PROCESSOR_FEATURES syntheticFeatures_{};
     HRESULT lastDoorbellError_ = S_OK;
+    bool tearingDown_ = false;
     bool msrExits_ = false;
     bool cpuidExits_ = false;
     std::vector<std::uint32_t> createdProcessors_;

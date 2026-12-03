@@ -183,6 +183,16 @@ void GuestAgent::Dispatch(Message message)
         if (!ready_.exchange(true)) VMM_INFO("Agent invité (spice-vdagent) connecté.");
         return;
     }
+    case kReply: {
+        // VDAgentReply {type, error}: the agent refused a monitors configuration
+        // (Windows' agent cannot add a mode to viogpudo: its vgpusrv service
+        // follows the window instead). Said once.
+        if (message.data.size() >= 8 && Load32(message.data.data()) == kMonitorsConfig && Load32(message.data.data() + 4) != 0 &&
+            !monitorsRefused_.exchange(true)) {
+            VMM_INFO("spice-vdagent : changement de taille d'écran refusé par le système invité.");
+        }
+        return;
+    }
     case kFileXferStatus: {
         if (message.data.size() < 8) return;
         {
@@ -250,6 +260,19 @@ void GuestAgent::Send(std::uint32_t type, std::span<const std::uint8_t> data)
                      message.begin() + static_cast<std::ptrdiff_t>(offset + size));
         serial_->Send(chunk);
     }
+}
+
+void GuestAgent::SendMonitorsConfig(std::uint32_t width, std::uint32_t height)
+{
+    std::vector<std::uint8_t> data;
+    Append32(data, 1); // num_of_monitors
+    Append32(data, 0); // flags
+    Append32(data, height);
+    Append32(data, width);
+    Append32(data, 32); // depth
+    Append32(data, 0);  // x
+    Append32(data, 0);  // y
+    Send(kMonitorsConfig, data);
 }
 
 std::size_t GuestAgent::Backlog() const

@@ -32,6 +32,8 @@ public:
 
     // VDAgentMessage types.
     enum Type : std::uint32_t {
+        kMonitorsConfig = 2,
+        kReply = 3,
         kClipboard = 4,
         kAnnounceCapabilities = 6,
         kClipboardGrab = 7,
@@ -45,6 +47,7 @@ public:
     // VD_AGENT_CLIPBOARD_* data types.
     enum ClipboardType : std::uint32_t { kNone = 0, kUtf8Text = 1, kImagePng = 2, kImageBmp = 3 };
     static constexpr std::uint32_t kCapGuestLineEndLf = 8;
+    static constexpr std::uint32_t kCapMonitorsConfig = 1; // VD_AGENT_CAP_MONITORS_CONFIG.
 
     struct Message {
         std::uint32_t type = 0;
@@ -72,6 +75,10 @@ public:
     void Send(std::uint32_t type, std::span<const std::uint8_t> data);
     // Queues files for transfer to the guest (in order, on a worker thread).
     void SendFiles(std::vector<std::filesystem::path> files);
+    // VDAgentMonitorsConfig: one monitor of `width` x `height` at (0, 0). The
+    // agent sets that display mode itself (Windows: the display driver must
+    // offer it; viogpudo lists the size the host asked for).
+    void SendMonitorsConfig(std::uint32_t width, std::uint32_t height);
 
 private:
     void Dispatch(Message message);
@@ -89,6 +96,7 @@ private:
     std::vector<std::uint8_t> message_; // Partial message (device lock).
     std::atomic_bool open_ = false;
     std::atomic_bool ready_ = false;
+    std::atomic_bool monitorsRefused_ = false; // A refused VDAgentMonitorsConfig was logged.
 
     mutable std::mutex mutex_;
     std::vector<std::uint32_t> guestCapabilities_;

@@ -535,6 +535,7 @@ std::uint32_t VirtioGpu::SetScanout(const std::vector<std::uint8_t>& request)
     }
     scanout_ = resource;
     scanoutRect_ = rect;
+    scanoutSize_ = (static_cast<std::uint64_t>(rect.width) << 32) | rect.height;
     scanoutActive_ = true;
     fullCopy_ = true;
     return kRespOkNoData;
@@ -854,6 +855,7 @@ std::uint32_t VirtioGpu::Execute3dControl(Command& command)
                 VMM_INFO("virtio-gpu: résolution invitée %ux%u.", rect.width, rect.height);
             }
             scanoutRect_ = rect;
+            scanoutSize_ = (static_cast<std::uint64_t>(rect.width) << 32) | rect.height;
             scanoutActive_ = true;
         }
         scanoutResourceId_ = id;

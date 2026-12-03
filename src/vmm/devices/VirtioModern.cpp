@@ -243,7 +243,8 @@ void VirtioModernDevice::WriteCommon(std::uint32_t offset, std::uint8_t size, st
     case 0x1C:
         if (queue != nullptr && (value & 1) != 0 && !queue->enabled) {
             queue->enabled = true;
-            queues_[selected_].Enable(queue->descriptors, queue->driver, queue->device, queue->size);
+            queues_[selected_].Enable(queue->descriptors, queue->driver, queue->device, queue->size,
+                                      (driverFeatures_ & VirtQueue::kFeatureEventIndex) != 0);
             ArmDoorbells();
         }
         break;
@@ -273,7 +274,7 @@ void VirtioModernDevice::Reset()
 
 void VirtioModernDevice::SignalUsedBuffers(std::uint16_t queue)
 {
-    if (queue >= queues_.size() || queues_[queue].InterruptSuppressed(memory_)) return;
+    if (queue >= queues_.size() || !queues_[queue].NeedInterrupt(memory_)) return;
     if (MsixEnabled()) {
         SendVector(queueConfig_[queue].vector);
         return;

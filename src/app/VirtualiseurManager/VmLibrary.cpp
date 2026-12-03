@@ -596,6 +596,28 @@ std::optional<std::string> SendCommand(const std::wstring& vmName, const char* c
     return reply;
 }
 
+namespace {
+
+// No system on the disk yet: it does not exist, or its first sector has no
+// partition table signature (55 AA: MBR, or GPT's protective MBR). The VM
+// creates disk.img at its first start, so a start that failed before Setup
+// partitioned it leaves an empty file. A layer (snapshots, linked clone) is
+// taken as installed.
+bool DiskLooksEmpty(const fs::path& disk)
+{
+    if (!PathExists(disk)) return true;
+    if (virtualiseur::whp::LayerFile::IsLayer(disk)) return false;
+    HANDLE file = CreateFileW(disk.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    unsigned char sector[512]{};
+    DWORD read = 0;
+    const bool ok = ReadFile(file, sector, sizeof(sector), &read, nullptr) && read == sizeof(sector);
+    CloseHandle(file);
+    return ok && !(sector[510] == 0x55 && sector[511] == 0xAA);
+}
+
+} // namespace
+
 bool LaunchVm(VmEntry& vm, std::wstring& message)
 {
     const auto& c = vm.config;
@@ -679,9 +701,9 @@ bool LaunchVm(VmEntry& vm, std::wstring& message)
             else warning += L" Second lecteur vide (image introuvable : " + c.iso2.wstring() + L").";
         }
         // Windows setup: "Press any key to boot from CD or DVD", answered by
-        // the VM while the disk has no system yet (first start, or boot from CD asked).
+        // the VM while the disk has no system yet (empty disk, or boot from CD asked).
         if (c.os.rfind(L"Windows", 0) == 0 && c.firmware == Firmware::Uefi && !c.iso.empty() &&
-            (!PathExists(c.disk) || c.boot == BootOrder::Cdrom)) {
+            (DiskLooksEmpty(c.disk) || c.boot == BootOrder::Cdrom)) {
             arguments += L" --cd-boot-key";
         }
         if (c.boot == BootOrder::Cdrom) arguments += L" --boot cdrom";

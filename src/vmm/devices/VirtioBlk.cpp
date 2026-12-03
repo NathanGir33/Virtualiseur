@@ -40,7 +40,7 @@ VirtioBlk::~VirtioBlk()
 
 std::uint64_t VirtioBlk::DeviceFeatures() const
 {
-    return kFeatureSegMax | kFeatureBlkSize | kFeatureFlush | VirtQueue::kFeatureIndirectDescriptors;
+    return kFeatureSegMax | kFeatureBlkSize | kFeatureFlush | VirtQueue::kFeatureIndirectDescriptors | VirtQueue::EventIndexOffer();
 }
 
 std::uint8_t VirtioBlk::ReadDeviceConfig(std::uint32_t offset)

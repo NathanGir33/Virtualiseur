@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <vector>
 
@@ -146,7 +147,7 @@ std::wstring LanguageFromLabel(const std::string& label)
 // elevated, the account is an administrator). Its own folder is the CD.
 constexpr char kSetupScript[] =
     "@echo off\r\n"
-    "rem Virtualiseur : pilotes virtio-win et agent invite QEMU, au premier demarrage.\r\n"
+    "rem Virtualiseur : pilotes virtio-win et agents invites, au premier demarrage.\r\n"
     "set LOG=%SystemRoot%\\Temp\\virtualiseur-setup.log\r\n"
     "set SRC=%~dp0\r\n"
     "echo Virtualiseur : installation des pilotes virtio-win... \r\n"
@@ -154,6 +155,17 @@ constexpr char kSetupScript[] =
     "for %%d in (viostor NetKVM vioserial vioinput viogpudo) do pnputil /add-driver \"%SRC%drivers\\%%d\\*.inf\" /install >> \"%LOG%\" 2>&1\r\n"
     "echo Virtualiseur : installation de l'agent invite QEMU... \r\n"
     "msiexec /i \"%SRC%qemu-ga-x86_64.msi\" /qn /norestart /l*v \"%SystemRoot%\\Temp\\virtualiseur-qemu-ga.log\"\r\n"
+    // viogpudo lists the size the host asks for; its service switches to it
+    // in the user's session: the desktop follows the VM window.
+    "echo Virtualiseur : suivi de la taille de la fenetre (VioGpu Resolution Service)... \r\n"
+    "if not exist \"%ProgramFiles%\\VioGpu\" mkdir \"%ProgramFiles%\\VioGpu\"\r\n"
+    "copy /y \"%SRC%drivers\\viogpudo\\vgpusrv.exe\" \"%ProgramFiles%\\VioGpu\\\" >> \"%LOG%\" 2>&1\r\n"
+    "copy /y \"%SRC%drivers\\viogpudo\\viogpuap.exe\" \"%ProgramFiles%\\VioGpu\\\" >> \"%LOG%\" 2>&1\r\n"
+    "\"%ProgramFiles%\\VioGpu\\vgpusrv.exe\" -i >> \"%LOG%\" 2>&1\r\n"
+    "if exist \"%SRC%spice-vdagent-x64.msi\" (\r\n"
+    "  echo Virtualiseur : agent SPICE, presse-papiers et depot de fichiers... \r\n"
+    "  msiexec /i \"%SRC%spice-vdagent-x64.msi\" /qn /norestart /l*v \"%SystemRoot%\\Temp\\virtualiseur-spice-vdagent.log\"\r\n"
+    ")\r\n"
     "echo termine >> \"%LOG%\"\r\n";
 
 constexpr const char* kDrivers[] = {"viostor", "NetKVM", "vioserial", "vioinput", "viogpudo"};
@@ -165,9 +177,15 @@ bool IsWindows(const std::wstring& os)
     return os.rfind(L"Windows", 0) == 0;
 }
 
-fs::path DefaultVirtioWinPath(const fs::path& library)
+fs::path PinnedPath(const fs::path& library, const PinnedFile& file)
 {
-    return library / kVirtioWinFileName;
+    return library / file.name;
+}
+
+bool PinnedPresent(const fs::path& library, const PinnedFile& file)
+{
+    std::error_code error;
+    return fs::file_size(PinnedPath(library, file), error) == file.bytes && !error;
 }
 
 std::string Sha256File(const fs::path& file, const Progress& progress)
@@ -195,7 +213,8 @@ std::string Sha256File(const fs::path& file, const Progress& progress)
     }
 }
 
-bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& cancelled, std::wstring& message)
+bool DownloadPinned(const PinnedFile& file, const fs::path& target, const Progress& progress, bool& cancelled,
+                    std::wstring& message)
 {
     cancelled = false;
     struct Handle {
@@ -208,8 +227,8 @@ bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& c
     const fs::path part = target.wstring() + L".part";
     std::error_code error;
     fs::create_directories(target.parent_path(), error);
-    if (FreeSpace(target.parent_path()) < kVirtioWinBytes + (64ull << 20)) {
-        message = L"Pas assez d'espace libre dans " + target.parent_path().wstring() + L" (il faut " + FormatBytes(kVirtioWinBytes) + L").";
+    if (FreeSpace(target.parent_path()) < file.bytes + (64ull << 20)) {
+        message = L"Pas assez d'espace libre dans " + target.parent_path().wstring() + L" (il faut " + FormatBytes(file.bytes) + L").";
         return false;
     }
     const auto fail = [&](const std::wstring& what) {
@@ -218,24 +237,24 @@ bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& c
         return false;
     };
 
-    Handle session{WinHttpOpen(L"Virtualiseur (telechargement de virtio-win)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    Handle session{WinHttpOpen(L"Virtualiseur (pilotes pour Windows)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                WINHTTP_NO_PROXY_BYPASS, 0)};
     if (session.value == nullptr) return fail(L"WinHTTP indisponible.");
     WinHttpSetTimeouts(session.value, 15000, 15000, 30000, 60000); // Resolve, connect, send, receive (each read).
-    Handle connection{WinHttpConnect(session.value, kVirtioWinHost, INTERNET_DEFAULT_HTTPS_PORT, 0)};
+    Handle connection{WinHttpConnect(session.value, file.host, INTERNET_DEFAULT_HTTPS_PORT, 0)};
     if (connection.value == nullptr) return fail(L"Connexion impossible.");
-    Handle request{WinHttpOpenRequest(connection.value, L"GET", kVirtioWinPath, nullptr, WINHTTP_NO_REFERER,
+    Handle request{WinHttpOpenRequest(connection.value, L"GET", file.path, nullptr, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
     if (request.value == nullptr) return fail(L"Requête impossible.");
     if (!WinHttpSendRequest(request.value, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.value, nullptr)) {
-        return fail(std::wstring(kVirtioWinHost) + L" injoignable (hors ligne ?), erreur " + std::to_wstring(GetLastError()) + L".");
+        return fail(std::wstring(file.host) + L" injoignable (hors ligne ?), erreur " + std::to_wstring(GetLastError()) + L".");
     }
     DWORD status = 0;
     DWORD size = sizeof(status);
     WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
                         &size, WINHTTP_NO_HEADER_INDEX);
-    if (status != 200) return fail(std::wstring(kVirtioWinHost) + L" a répondu " + std::to_wstring(status) + L".");
+    if (status != 200) return fail(std::wstring(file.host) + L" a répondu " + std::to_wstring(status) + L".");
 
     try {
         Sha256 hash;
@@ -245,7 +264,7 @@ bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& c
             if (!output) return fail(L"Impossible de créer " + part.wstring() + L".");
             std::vector<char> buffer(1 << 20);
             for (;;) {
-                if (progress && !progress(done, kVirtioWinBytes)) {
+                if (progress && !progress(done, file.bytes)) {
                     cancelled = true;
                     output.close();
                     return fail(L"Téléchargement annulé.");
@@ -257,7 +276,7 @@ bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& c
                 }
                 if (read == 0) break;
                 done += read;
-                if (done > kVirtioWinBytes) {
+                if (done > file.bytes) {
                     output.close();
                     return fail(L"Le fichier reçu est plus grand que prévu : abandon.");
                 }
@@ -269,10 +288,10 @@ bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& c
                 }
             }
         }
-        if (done != kVirtioWinBytes) return fail(L"Téléchargement incomplet (" + FormatBytes(done) + L").");
+        if (done != file.bytes) return fail(std::wstring(file.label) + L" : téléchargement incomplet (" + FormatBytes(done) + L").");
         const auto digest = hash.Hex();
-        if (digest != kVirtioWinSha256) {
-            return fail(L"Empreinte SHA-256 inattendue (" + Wide(digest) + L") : fichier rejeté.");
+        if (digest != file.sha256) {
+            return fail(std::wstring(file.label) + L" : empreinte SHA-256 inattendue (" + Wide(digest) + L"), fichier rejeté.");
         }
     } catch (const std::exception& exception) {
         return fail(Wide(exception.what()));
@@ -280,8 +299,8 @@ bool DownloadVirtioWin(const fs::path& target, const Progress& progress, bool& c
     if (!MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return fail(L"Impossible de renommer " + part.wstring() + L" (erreur " + std::to_wstring(GetLastError()) + L").");
     }
-    if (progress) progress(kVirtioWinBytes, kVirtioWinBytes);
-    message = L"virtio-win " + std::wstring(kVirtioWinVersion) + L" téléchargé, empreinte SHA-256 vérifiée.";
+    if (progress) progress(file.bytes, file.bytes);
+    message = std::wstring(file.label) + L" téléchargé, empreinte SHA-256 vérifiée.";
     return true;
 }
 
@@ -347,6 +366,40 @@ std::string BuildAutounattend(const UnattendOptions& o)
                L"    </component>\r\n";
         return xml;
     };
+    const std::wstring firstLogon =
+        L"      <FirstLogonCommands>\r\n"
+        L"        <SynchronousCommand wcm:action=\"add\">\r\n"
+        L"          <Order>1</Order>\r\n"
+        L"          <CommandLine>cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\\virtualiseur-setup.cmd call %d:\\virtualiseur-setup.cmd</CommandLine>\r\n"
+        L"          <Description>Virtualiseur : pilotes virtio-win et agents invites</Description>\r\n"
+        L"          <RequiresUserInput>false</RequiresUserInput>\r\n"
+        L"        </SynchronousCommand>\r\n"
+        L"      </FirstLogonCommands>\r\n";
+    if (!o.unattended) {
+        // Setup asks its questions; the first logon (the account made in
+        // OOBE, an administrator) installs the drivers and agents. Setup
+        // keeps an answer file found on a disc only if it has settings for
+        // its own pass (windowsPE: "does not meet criteria to be used for
+        // this unattend pass" otherwise, and the oobeSystem part is lost):
+        // one that asks nothing, no diagnostics sent by Setup. Such a file
+        // must have a ProductKey too ("cannot read the <ProductKey> setting"
+        // with the multi-edition ISO): an empty one whose page is always shown.
+        return Utf8(
+            L"<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n"
+            L"<!-- Généré par Virtualiseur : installation de Windows avec ses questions ; pilotes et agents installés à la première ouverture de session. -->\r\n"
+            L"<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n"
+            L"  <settings pass=\"windowsPE\">\r\n"
+            L"    <component name=\"Microsoft-Windows-Setup\"" + component + L">\r\n"
+            L"      <Diagnostics><OptIn>false</OptIn></Diagnostics>\r\n"
+            L"      <UserData><ProductKey><Key></Key><WillShowUI>Always</WillShowUI></ProductKey></UserData>\r\n"
+            L"    </component>\r\n"
+            L"  </settings>\r\n"
+            L"  <settings pass=\"oobeSystem\">\r\n"
+            L"    <component name=\"Microsoft-Windows-Shell-Setup\"" + component + L">\r\n" + firstLogon +
+            L"    </component>\r\n"
+            L"  </settings>\r\n"
+            L"</unattend>\r\n");
+    }
     const std::wstring user = XmlEscape(o.user);
     const std::wstring password = L"<Password><Value>" + EncodedPassword(o.password) + L"</Value><PlainText>false</PlainText></Password>";
     std::wstring xml =
@@ -413,21 +466,15 @@ std::string BuildAutounattend(const UnattendOptions& o)
         L"        <Username>" + user + L"</Username>\r\n"
         L"        " + password + L"\r\n"
         L"      </AutoLogon>\r\n"
-        L"      <FirstLogonCommands>\r\n"
-        L"        <SynchronousCommand wcm:action=\"add\">\r\n"
-        L"          <Order>1</Order>\r\n"
-        L"          <CommandLine>cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\\virtualiseur-setup.cmd call %d:\\virtualiseur-setup.cmd</CommandLine>\r\n"
-        L"          <Description>Virtualiseur : pilotes virtio-win et agent invite</Description>\r\n"
-        L"          <RequiresUserInput>false</RequiresUserInput>\r\n"
-        L"        </SynchronousCommand>\r\n"
-        L"      </FirstLogonCommands>\r\n"
+        + firstLogon +
         L"    </component>\r\n"
         L"  </settings>\r\n"
         L"</unattend>\r\n";
     return Utf8(xml);
 }
 
-bool BuildSetupIso(const fs::path& virtioWin, const UnattendOptions& options, const fs::path& target, std::wstring& message)
+bool BuildSetupIso(const fs::path& virtioWin, const fs::path& vdagentMsi, const UnattendOptions& options, const fs::path& target,
+                   std::wstring& message)
 {
     try {
         const virtualiseur::whp::Iso9660Image source(virtioWin);
@@ -441,7 +488,8 @@ bool BuildSetupIso(const fs::path& virtioWin, const UnattendOptions& options, co
             const auto items = source.ListDirectory(folder);
             std::size_t files = 0;
             for (const auto& item : items) {
-                if (item.directory) continue;
+                // Debug symbols: 15 Mo nobody needs in the guest.
+                if (item.directory || (item.name.size() > 4 && _stricmp(item.name.c_str() + item.name.size() - 4, ".pdb") == 0)) continue;
                 auto data = source.ReadWholeFile(folder + "/" + item.name);
                 // Setup loads the storage driver from $WinPEDriver$ (any drive): the disk appears.
                 if (std::string(driver) == "viostor") iso.AddFile("$WinPEDriver$/viostor/" + item.name, data);
@@ -452,6 +500,12 @@ bool BuildSetupIso(const fs::path& virtioWin, const UnattendOptions& options, co
         }
         iso.AddFile("cert/Virtio_Win_Red_Hat_CA.cer", source.ReadWholeFile("cert/Virtio_Win_Red_Hat_CA.cer"));
         iso.AddFile("qemu-ga-x86_64.msi", source.ReadWholeFile("guest-agent/qemu-ga-x86_64.msi"));
+        if (!vdagentMsi.empty()) {
+            std::ifstream input(vdagentMsi, std::ios::binary);
+            std::vector<std::uint8_t> msi((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (msi.empty()) throw std::runtime_error("spice-vdagent illisible");
+            iso.AddFile("spice-vdagent-x64.msi", std::move(msi));
+        }
         std::error_code error;
         fs::create_directories(target.parent_path(), error);
         iso.Write(target);

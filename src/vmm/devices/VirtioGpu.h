@@ -89,6 +89,13 @@ public:
 
     // Device lock held: asks the guest to switch to a new resolution.
     void RequestDisplaySize(std::uint32_t width, std::uint32_t height);
+    // Any thread: the size the guest driver last set on its scanout
+    // ({0, 0} before it took the screen), to see whether it followed a request.
+    std::pair<std::uint32_t, std::uint32_t> ScanoutSize() const noexcept
+    {
+        const auto size = scanoutSize_.load();
+        return {static_cast<std::uint32_t>(size >> 32), static_cast<std::uint32_t>(size)};
+    }
     // UI thread: the window can draw the shared Direct3D texture (virgl mode).
     void SetTextureDisplay(bool enabled);
     // Any thread: allows the shared texture at all (--gpu-share, control pipe).
@@ -213,6 +220,7 @@ private:
     std::atomic_uint32_t displayHeight_;
     std::uint32_t eventsRead_ = 0;
     mutable std::atomic<std::uint64_t> lastEdidSize_ = 0; // width << 32 | height of the last EDID served (log).
+    std::atomic<std::uint64_t> scanoutSize_ = 0;          // ScanoutSize(): width << 32 | height.
     std::map<std::uint32_t, std::shared_ptr<Resource>> resources_;
     std::uint64_t resourceBytes_ = 0;
 

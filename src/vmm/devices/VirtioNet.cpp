@@ -20,7 +20,7 @@ VirtioNet::VirtioNet(const GuestMemory& memory, const VirtioPlacement& placement
 
 std::uint64_t VirtioNet::DeviceFeatures() const
 {
-    return kFeatureMac | kFeatureStatus | VirtQueue::kFeatureIndirectDescriptors;
+    return kFeatureMac | kFeatureStatus | VirtQueue::kFeatureIndirectDescriptors | VirtQueue::EventIndexOffer();
 }
 
 std::uint8_t VirtioNet::ReadDeviceConfig(std::uint32_t offset)
