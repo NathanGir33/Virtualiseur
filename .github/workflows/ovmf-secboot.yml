@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 env:
-  EDK2_TAG: edk2-stable202611
-  EDK2_COMMIT: 556dcfb466e9f05affeaff881d738807f8156d3c
+  EDK2_TAG: edk2-stable202508.01
+  EDK2_COMMIT: 4271afe8049fca7ad59b19577ea3fac5c1bba041
   VIRT_FIRMWARE: virt-firmware==26.10
   SECUREBOOT_OBJECTS_COMMIT: 81b51ff1a4bcbba9f61464df6c2d9413b86f687d
 
