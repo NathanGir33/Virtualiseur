@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 env:
-  EDK2_TAG: edk2-stable202502
-  EDK2_COMMIT: fbe0805b2091393406952e84724188f8c1941837
+  EDK2_TAG: edk2-stable202611
+  EDK2_COMMIT: 556dcfb466e9f05affeaff881d738807f8156d3c
   VIRT_FIRMWARE: virt-firmware==26.10
   SECUREBOOT_OBJECTS_COMMIT: 81b51ff1a4bcbba9f61464df6c2d9413b86f687d
 
@@ -48,13 +48,17 @@ jobs:
           cd edk2
           make -C BaseTools -j"$(nproc)"
           . ./edksetup.sh
-          build -a X64 -t GCC5 -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc \
+          # The GCC5 toolchain tag became GCC in 2025: use the one this tree defines.
+          TC=GCC5
+          if grep -q '^\*_GCC_X64_CC_PATH' Conf/tools_def.txt; then TC=GCC; fi
+          echo "TC=$TC" >> "$GITHUB_ENV"
+          build -a X64 -t "$TC" -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc \
             -D FD_SIZE_4MB \
             -D SECURE_BOOT_ENABLE=TRUE \
             -D TPM2_ENABLE=TRUE \
             -D SMM_REQUIRE=FALSE \
             -D BUILD_SHELL=FALSE
-          ls -l Build/OvmfX64/RELEASE_GCC5/FV/OVMF_CODE.fd Build/OvmfX64/RELEASE_GCC5/FV/OVMF_VARS.fd
+          ls -l Build/OvmfX64/RELEASE_${TC}/FV/OVMF_CODE.fd Build/OvmfX64/RELEASE_${TC}/FV/OVMF_VARS.fd
 
       - name: Modèle de variables avec les clés Microsoft
         run: |
@@ -64,8 +68,8 @@ jobs:
             "https://raw.githubusercontent.com/microsoft/secureboot_objects/$SECUREBOOT_OBJECTS_COMMIT/PostSignedObjects/DBX/amd64/DBXUpdate.bin"
           sha256sum DBXUpdate.bin
           mkdir out
-          cp edk2/Build/OvmfX64/RELEASE_GCC5/FV/OVMF_CODE.fd out/OVMF_CODE_4M.secboot.fd
-          cp edk2/Build/OvmfX64/RELEASE_GCC5/FV/OVMF_VARS.fd out/OVMF_VARS_4M.blank.fd
+          cp edk2/Build/OvmfX64/RELEASE_${TC}/FV/OVMF_CODE.fd out/OVMF_CODE_4M.secboot.fd
+          cp edk2/Build/OvmfX64/RELEASE_${TC}/FV/OVMF_VARS.fd out/OVMF_VARS_4M.blank.fd
           # PK: Microsoft's "Windows OEM Devices" (KEK updates from Windows
           # Update are signed for it); KEK 2011 + 2023; db: Windows PCA 2011,
           # UEFI CA 2011, Windows UEFI CA 2023, UEFI CA 2023, Option ROM CA 2023.
@@ -79,7 +83,7 @@ jobs:
           cp edk2/License.txt out/EDK2-License.txt
           cp edk2/CryptoPkg/Library/OpensslLib/openssl/LICENSE.txt out/OpenSSL-LICENSE.txt
           {
-            echo "EDK2 $EDK2_TAG ($EDK2_COMMIT), OvmfPkgX64, RELEASE GCC5"
+            echo "EDK2 $EDK2_TAG ($EDK2_COMMIT), OvmfPkgX64, RELEASE $TC"
             echo "Options : FD_SIZE_4MB SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE SMM_REQUIRE=FALSE BUILD_SHELL=FALSE"
             echo "Clés : $VIRT_FIRMWARE --enroll-microsoft --microsoft-kek all --microsoft-db all"
             echo "dbx : microsoft/secureboot_objects@$SECUREBOOT_OBJECTS_COMMIT PostSignedObjects/DBX/amd64/DBXUpdate.bin"
